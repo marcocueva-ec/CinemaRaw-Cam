@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Outer Brushed Titanium Bezel -->
+    <path
+        android:pathData="M54,14 A40,40 0 1,1 53.99,14 Z"
+        android:strokeWidth="1.2"
+        android:strokeColor="#FF9DA2AD">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="18"
+                android:startY="18"
+                android:endX="90"
+                android:endY="90">
+                <item android:offset="0.0" android:color="#FF7C8089" />
+                <item android:offset="0.35" android:color="#FF292C33" />
+                <item android:offset="0.68" android:color="#FF626670" />
+                <item android:offset="1.0" android:color="#FF16181D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Recessed Dark Optical Barrel -->
+    <path
+        android:pathData="M54,20.5 A33.5,33.5 0 1,1 53.99,20.5 Z"
+        android:fillColor="#FF111317"
+        android:strokeWidth="1.1"
+        android:strokeColor="#FF8E939E" />
+
+    <!-- Metallic Iris Blade Disk -->
+    <path android:pathData="M54,22 A32,32 0 1,1 53.99,22 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="46"
+                android:centerY="42"
+                android:gradientRadius="36">
+                <item android:offset="0.0" android:color="#FFD3D7E0" />
+                <item android:offset="0.58" android:color="#FF686D78" />
+                <item android:offset="1.0" android:color="#FF25282E" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 10 Precision Aperture Blade Cuts -->
+    <path
+        android:pathData="M54,22 L67,39 M73,28 L75,49 M84.5,44 L72.5,61.5 M84.5,64 L63.5,72 M73,80 L50.5,75.5 M54,86 L41,69 M35,80 L33,59 M23.5,64 L35.5,46.5 M23.5,44 L44.5,36 M35,28 L57.5,32.5"
+        android:strokeWidth="1.35"
+        android:strokeColor="#FF121418"
+        android:strokeLineCap="round" />
+
+    <!-- Deep Shadow Ring Around Center Glass -->
+    <path
+        android:pathData="M54,31.5 A22.5,22.5 0 1,1 53.99,31.5 Z"
+        android:fillColor="#FF140303" />
+
+    <!-- Glossy Crimson Red Optical Center Dome -->
+    <path
+        android:pathData="M54,33 A21,21 0 1,1 53.99,33 Z"
+        android:strokeWidth="0.9"
+        android:strokeColor="#77FF8A80">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="46"
+                android:centerY="43"
+                android:gradientRadius="26">
+                <item android:offset="0.0" android:color="#FFFF5C52" />
+                <item android:offset="0.34" android:color="#FFE31919" />
+                <item android:offset="0.78" android:color="#FF9C0707" />
+                <item android:offset="1.0" android:color="#FF4A0202" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Upper Glass Specular Highlight -->
+    <path android:pathData="M39.5,42.5 A12.5,7.2 0 1,1 64.5,42.5 A12.5,7.2 0 1,1 39.5,42.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="52"
+                android:startY="35"
+                android:endX="52"
+                android:endY="50">
+                <item android:offset="0.0" android:color="#CCFFFFFF" />
+                <item android:offset="0.55" android:color="#28FFFFFF" />
+                <item android:offset="1.0" android:color="#00FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Sharp Catchlight Dot -->
+    <path
+        android:pathData="M44.5,38 A2.1,2.1 0 1,1 44.49,38 Z"
+        android:fillColor="#E0FFFFFF" />
+</vector>

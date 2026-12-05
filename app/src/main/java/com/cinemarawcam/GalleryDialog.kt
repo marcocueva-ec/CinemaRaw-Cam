@@ -1,0 +1,432 @@
+package com.cinemarawcam
+
+import android.app.Dialog
+import android.content.ContentUris
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.media.MediaMetadataRetriever
+import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Size
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.Window
+import android.widget.FrameLayout
+import android.widget.GridLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import android.widget.VideoView
+import java.util.concurrent.Executors
+
+data class RecordedClip(
+    val uri: Uri,
+    val name: String,
+    val durationMs: Long
+)
+
+class GalleryDialog(
+    private val context: Context,
+    private val onClipsChanged: (List<RecordedClip>) -> Unit
+) {
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    fun loadClips(callback: (List<RecordedClip>) -> Unit) {
+        ioExecutor.execute {
+            val list = mutableListOf<RecordedClip>()
+            val projection = arrayOf(
+                MediaStore.Video.Media._ID,
+                MediaStore.Video.Media.DISPLAY_NAME,
+                MediaStore.Video.Media.DURATION
+            )
+            val selection = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+            } else {
+                "${MediaStore.Video.Media.DATA} LIKE ?"
+            }
+            val args = arrayOf("%CinemaRawCam%")
+            val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
+            try {
+                context.contentResolver.query(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    sortOrder
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+                    val nameCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+                    val durCol = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(idCol)
+                        val name = cursor.getString(nameCol) ?: "Clip.MP4"
+                        val dur = cursor.getLong(durCol)
+                        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                        list.add(RecordedClip(uri, name, dur))
+                    }
+                }
+            } catch (_: Exception) {}
+            mainHandler.post { callback(list) }
+        }
+    }
+
+    fun loadSquareThumbnail(uri: Uri, callback: (Bitmap?) -> Unit) {
+        ioExecutor.execute {
+            val bmp = try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    context.contentResolver.loadThumbnail(uri, Size(240, 240), null)
+                } else {
+                    val mmr = MediaMetadataRetriever()
+                    mmr.setDataSource(context, uri)
+                    val frame = mmr.frameAtTime
+                    mmr.release()
+                    frame
+                }
+            } catch (_: Exception) {
+                null
+            }
+            mainHandler.post { callback(bmp) }
+        }
+    }
+
+    fun show() {
+        val dialog = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+
+        val root = FrameLayout(context).apply {
+            setBackgroundColor(Color.parseColor("#E608080A"))
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+        }
+
+        val mainCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // Top Bar
+        val topBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(10))
+        }
+        val titleTv = TextView(context).apply {
+            text = "GALERÍA · CINEMARAW CAM"
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val closeBtn = makePillButton("CERRAR ✕", "#27272A", Color.WHITE) { dialog.dismiss() }
+        topBar.addView(titleTv)
+        topBar.addView(closeBtn)
+        mainCol.addView(topBar)
+
+        val scroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val grid = GridLayout(context).apply {
+            columnCount = 5
+            useDefaultMargins = true
+        }
+        scroll.addView(grid)
+        mainCol.addView(scroll)
+        root.addView(mainCol)
+
+        // Player Overlay container
+        val playerOverlay = FrameLayout(context).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#F5050507"))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(playerOverlay)
+
+        fun populateGrid() {
+            grid.removeAllViews()
+            loadClips { clips ->
+                onClipsChanged(clips)
+                titleTv.text = "GALERÍA · CINEMARAW CAM (${clips.size} clips)"
+                if (clips.isEmpty()) {
+                    val empty = TextView(context).apply {
+                        text = "No hay clips grabados todavía en DCIM/CinemaRawCam."
+                        setTextColor(Color.parseColor("#A1A1AA"))
+                        typeface = Typeface.MONOSPACE
+                        textSize = 12f
+                        setPadding(dp(12), dp(36), dp(12), dp(12))
+                    }
+                    grid.addView(empty)
+                    return@loadClips
+                }
+
+                val cardSize = dp(116)
+                for (clip in clips) {
+                    val card = FrameLayout(context).apply {
+                        layoutParams = GridLayout.LayoutParams().apply {
+                            width = cardSize
+                            height = cardSize
+                            setMargins(dp(5), dp(5), dp(5), dp(5))
+                        }
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#18181B"))
+                            cornerRadius = dp(10).toFloat()
+                            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                        }
+                        clipToOutline = true
+                    }
+
+                    val thumb = ImageView(context).apply {
+                        scaleType = ImageView.ScaleType.CENTER_CROP
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT
+                        )
+                    }
+                    loadSquareThumbnail(clip.uri) { bmp ->
+                        if (bmp != null) thumb.setImageBitmap(bmp)
+                    }
+                    card.addView(thumb)
+
+                    val durLabel = TextView(context).apply {
+                        text = formatMs(clip.durationMs)
+                        textSize = 9f
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.WHITE)
+                        setBackgroundColor(Color.parseColor("#B0000000"))
+                        setPadding(dp(4), dp(2), dp(4), dp(2))
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.TOP or Gravity.END
+                        ).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+                    }
+                    card.addView(durLabel)
+
+                    val nameLabel = TextView(context).apply {
+                        text = clip.name
+                        textSize = 8f
+                        maxLines = 1
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(Color.parseColor("#F59E0B"))
+                        setBackgroundColor(Color.parseColor("#C0000000"))
+                        setPadding(dp(4), dp(3), dp(4), dp(3))
+                        layoutParams = FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            Gravity.BOTTOM
+                        )
+                    }
+                    card.addView(nameLabel)
+
+                    card.setOnClickListener {
+                        openPlayer(playerOverlay, clip) {
+                            populateGrid()
+                        }
+                    }
+                    grid.addView(card)
+                }
+            }
+        }
+
+        populateGrid()
+        dialog.setContentView(root)
+        dialog.show()
+    }
+
+    private fun openPlayer(container: FrameLayout, clip: RecordedClip, onDeleted: () -> Unit) {
+        container.removeAllViews()
+        container.visibility = View.VISIBLE
+
+        val col = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        var lut709Active = false
+        var deleteArmed = false
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(6))
+        }
+        val nameTv = TextView(context).apply {
+            text = clip.name
+            setTextColor(Color.WHITE)
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val videoHolder = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val videoView = VideoView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
+            )
+            setVideoURI(clip.uri)
+        }
+        videoHolder.addView(videoView)
+
+        val lutBtn = makePillButton("709", "#27272A", Color.WHITE) { btn ->
+            lut709Active = !lut709Active
+            (btn.background as? GradientDrawable)?.setColor(
+                Color.parseColor(if (lut709Active) "#D97706" else "#27272A")
+            )
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (lut709Active) {
+                    val cm = ColorMatrix().apply { setSaturation(1.35f) }
+                    videoView.foreground = GradientDrawable().apply {
+                        colorFilter = ColorMatrixColorFilter(cm)
+                    }
+                } else {
+                    videoView.foreground = null
+                }
+            }
+        }
+
+        val closePlayerBtn = makePillButton("✕", "#27272A", Color.WHITE) {
+            videoView.stopPlayback()
+            container.visibility = View.GONE
+        }
+
+        topRow.addView(nameTv)
+        topRow.addView(lutBtn)
+        topRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        topRow.addView(closePlayerBtn)
+        col.addView(topRow)
+        col.addView(videoHolder)
+
+        // Bottom Controls Bar
+        val bar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(4))
+        }
+
+        lateinit var playBtn: TextView
+        playBtn = makePillButton("❚❚", "#3F3F46", Color.WHITE) {
+            if (videoView.isPlaying) {
+                videoView.pause()
+                playBtn.text = "▶"
+            } else {
+                videoView.start()
+                playBtn.text = "❚❚"
+            }
+        }
+
+        val seekBar = SeekBar(context).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+
+        val shareBtn = makePillButton("Compartir", "#B45309", Color.WHITE) {
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "video/mp4"
+                putExtra(Intent.EXTRA_STREAM, clip.uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Compartir ${clip.name}"))
+        }
+
+        val deleteBtn = makePillButton("Borrar", "#27272A", Color.parseColor("#F87171")) { btn ->
+            if (!deleteArmed) {
+                deleteArmed = true
+                btn.text = "¿Seguro?"
+                (btn.background as? GradientDrawable)?.setColor(Color.parseColor("#991B1B"))
+            } else {
+                try {
+                    videoView.stopPlayback()
+                    context.contentResolver.delete(clip.uri, null, null)
+                    Toast.makeText(context, "Eliminado: ${clip.name}", Toast.LENGTH_SHORT).show()
+                    container.visibility = View.GONE
+                    onDeleted()
+                } catch (_: Exception) {
+                    Toast.makeText(context, "No se pudo borrar el archivo", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+
+        bar.addView(playBtn)
+        bar.addView(seekBar)
+        bar.addView(shareBtn)
+        bar.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        bar.addView(deleteBtn)
+        col.addView(bar)
+
+        container.addView(col)
+
+        val progressTick = object : Runnable {
+            override fun run() {
+                if (container.visibility == View.VISIBLE && videoView.isPlaying) {
+                    seekBar.progress = videoView.currentPosition
+                    mainHandler.postDelayed(this, 150)
+                }
+            }
+        }
+
+        videoView.setOnPreparedListener { mp ->
+            seekBar.max = mp.duration.coerceAtLeast(1)
+            mp.isLooping = true
+            videoView.start()
+            playBtn.text = "❚❚"
+            mainHandler.post(progressTick)
+        }
+
+        videoHolder.setOnClickListener { playBtn.performClick() }
+
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (fromUser) videoView.seekTo(progress)
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {}
+        })
+    }
+
+    private fun makePillButton(label: String, bgHex: String, textColor: Int, onClick: (TextView) -> Unit): TextView {
+        return TextView(context).apply {
+            text = label
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(textColor)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(bgHex))
+                cornerRadius = dp(7).toFloat()
+            }
+            setOnClickListener { onClick(this) }
+        }
+    }
+
+    private fun formatMs(ms: Long): String {
+        val sec = (ms / 1000L).coerceAtLeast(0L)
+        return String.format("%02d:%02d", sec / 60, sec % 60)
+    }
+
+    private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+}
