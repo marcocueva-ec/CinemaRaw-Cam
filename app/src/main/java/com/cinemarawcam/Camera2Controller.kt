@@ -326,7 +326,7 @@ class Camera2Controller(context: Context) {
 
         // Map to active 16:9 or 4:3 visible strip inside sensor active array
         val sensorAspect = sensorRect.width().toFloat() / sensorRect.height().coerceAtLeast(1).toFloat()
-        val streamAspect = currentVideoSize.width.toFloat() / currentVideoSize.height().coerceAtLeast(1).toFloat()
+        val streamAspect = currentVideoSize.width.toFloat() / currentVideoSize.height.coerceAtLeast(1).toFloat()
         val visibleRect = if (streamAspect > sensorAspect) {
             val visH = (sensorRect.width() / streamAspect).toInt().coerceIn(2, sensorRect.height())
             val top = sensorRect.top + (sensorRect.height() - visH) / 2
