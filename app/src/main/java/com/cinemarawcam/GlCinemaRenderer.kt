@@ -50,6 +50,7 @@ class GlCinemaRenderer(
     private var encoderHeight = 1080
 
     private val stMatrix = FloatArray(16)
+    private val eglDimTmp = IntArray(1)
     private val isReleased = AtomicBoolean(false)
     private var frameCounter = 0
     private var onFrameEncodedCallback: (() -> Unit)? = null
@@ -79,16 +80,11 @@ class GlCinemaRenderer(
     private var uPeakingLoc = -1
     private var uTexelSizeLoc = -1
 
-    fun initPreview(previewSurface: Surface, width: Int, height: Int, onCameraSurfaceReady: (Surface) -> Unit) {
+    fun initPreview(previewSurface: Surface, width: Int, height: Int, onReady: () -> Unit) {
         glHandler.post {
             if (isReleased.get()) return@post
-            previewWidth = width.coerceAtLeast(1)
-            previewHeight = height.coerceAtLeast(1)
             setupEglIfNeeded()
-            destroyPreviewSurface()
-            val surfaceAttrs = intArrayOf(EGL14.EGL_NONE)
-            previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, previewSurface, surfaceAttrs, 0)
-            EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            recreatePreviewEglSurface(previewSurface, width, height)
 
             if (program == 0) {
                 program = buildProgram(CinemaLogShader.VERTEX_SHADER, CinemaLogShader.FRAGMENT_SHADER)
@@ -114,29 +110,57 @@ class GlCinemaRenderer(
                     setDefaultBufferSize(sensorWidth, sensorHeight)
                     setOnFrameAvailableListener({ renderFrame() }, glHandler)
                 }
-                cameraInputSurface = Surface(surfaceTexture)
             }
 
             onViewportChanged(computeViewportRect())
-            cameraInputSurface?.let { onCameraSurfaceReady(it) }
+            onReady()
         }
     }
 
-    fun updatePreviewSize(width: Int, height: Int) {
+    fun updatePreviewSurface(previewSurface: Surface, width: Int, height: Int) {
         glHandler.post {
-            previewWidth = width.coerceAtLeast(1)
-            previewHeight = height.coerceAtLeast(1)
+            if (isReleased.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return@post
+            val orientationChanged = (width > height) != (previewWidth > previewHeight)
+            if (previewEglSurface == EGL14.EGL_NO_SURFACE || orientationChanged) {
+                recreatePreviewEglSurface(previewSurface, width, height)
+            } else {
+                previewWidth = width.coerceAtLeast(1)
+                previewHeight = height.coerceAtLeast(1)
+            }
             onViewportChanged(computeViewportRect())
         }
     }
 
-    fun updateSensorSize(width: Int, height: Int) {
+    fun configureCameraSurface(width: Int, height: Int, onSurfaceReady: (Surface) -> Unit) {
         glHandler.post {
+            if (isReleased.get()) return@post
             sensorWidth = width.coerceAtLeast(1)
             sensorHeight = height.coerceAtLeast(1)
-            surfaceTexture?.setDefaultBufferSize(sensorWidth, sensorHeight)
+            val st = surfaceTexture ?: return@post
+            st.setDefaultBufferSize(sensorWidth, sensorHeight)
+            try { cameraInputSurface?.release() } catch (_: Exception) {}
+            val freshSurface = Surface(st)
+            cameraInputSurface = freshSurface
             onViewportChanged(computeViewportRect())
+            onSurfaceReady(freshSurface)
         }
+    }
+
+    private fun recreatePreviewEglSurface(previewSurface: Surface, fallbackW: Int, fallbackH: Int) {
+        destroyPreviewSurface()
+        val surfaceAttrs = intArrayOf(EGL14.EGL_NONE)
+        previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, previewSurface, surfaceAttrs, 0)
+        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+        val realW = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_WIDTH)
+        val realH = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_HEIGHT)
+        previewWidth = (if (realW > 0) realW else fallbackW).coerceAtLeast(1)
+        previewHeight = (if (realH > 0) realH else fallbackH).coerceAtLeast(1)
+    }
+
+    private fun queryEglSurfaceDim(surface: EGLSurface, attr: Int): Int {
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || surface == EGL14.EGL_NO_SURFACE) return 0
+        EGL14.eglQuerySurface(eglDisplay, surface, attr, eglDimTmp, 0)
+        return eglDimTmp[0]
     }
 
     fun attachEncoderSurface(surface: Surface, width: Int, height: Int, onFrameSent: () -> Unit) {
@@ -187,12 +211,22 @@ class GlCinemaRenderer(
         val st = surfaceTexture ?: return
 
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+
+        // Always sync with real EGL window buffer dimensions to prevent aspect stretch
+        val realW = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_WIDTH)
+        val realH = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_HEIGHT)
+        if (realW > 0 && realH > 0 && (realW != previewWidth || realH != previewHeight)) {
+            previewWidth = realW
+            previewHeight = realH
+            onViewportChanged(computeViewportRect())
+        }
+
         st.updateTexImage()
         st.getTransformMatrix(stMatrix)
         val timestampNs = st.timestamp
         val state = stateProvider()
 
-        // PASS 1: Preview Surface (1:1 aspect ratio, black pillarboxes, monitor assist + overlays)
+        // PASS 1: Preview Surface (exact 1:1 aspect ratio, black pillarboxes, monitor assist + overlays)
         val vp = computeViewportRect()
         GLES30.glViewport(0, 0, previewWidth, previewHeight)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -202,7 +236,6 @@ class GlCinemaRenderer(
         GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
         drawQuad(state, isPreview = 1, vp.width(), vp.height())
 
-        // Lightweight live histogram sampling every 4 frames
         frameCounter++
         if (frameCounter % 4 == 0 && vp.width() >= histSampleW && vp.height() >= histSampleH) {
             sampleHistogram(vp.left, glBottom, vp.width(), vp.height())

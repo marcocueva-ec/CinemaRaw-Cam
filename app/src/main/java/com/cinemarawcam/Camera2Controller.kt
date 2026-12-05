@@ -13,6 +13,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.MediaRecorder
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Range
@@ -20,11 +21,9 @@ import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
-class Camera2Controller(
-    context: Context,
-    private val onSizeSelected: (Size) -> Unit
-) {
+class Camera2Controller(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val bgThread = HandlerThread("Camera2Bg").apply { start() }
     private val bgHandler = Handler(bgThread.looper)
@@ -37,8 +36,8 @@ class Camera2Controller(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
-    private var targetSurface: Surface? = null
     private var activeCharacteristics: CameraCharacteristics? = null
+    private var activeCropRect: Rect? = null
     var currentVideoSize: Size = Size(3840, 2160)
         private set
 
@@ -61,7 +60,6 @@ class Camera2Controller(
             return listOf(LensInfo("0", "1x", 4.8f, 1.88f, "LYTIA 700C"))
         }
 
-        // Main wide is usually first / larger focal length; ultrawide has shorter focal length
         val sortedDesc = candidates.sortedByDescending { it.focalMm }
         val main = sortedDesc.first().copy(tag = "1x", sensorName = "LYTIA 700C")
         val ultra = sortedDesc.lastOrNull { it.cameraId != main.cameraId && it.focalMm < main.focalMm * 0.78f }
@@ -72,70 +70,115 @@ class Camera2Controller(
 
     fun activeLens(): LensInfo = availableLenses[activeLensIndex.coerceIn(0, availableLenses.lastIndex)]
 
-    fun switchLens(surface: Surface, state: CameraState): LensInfo {
+    fun switchLens(
+        state: CameraState,
+        prepareSurface: (Size, (Surface) -> Unit) -> Unit
+    ): LensInfo {
         if (availableLenses.size > 1) {
             activeLensIndex = (activeLensIndex + 1) % availableLenses.size
-            openCamera(surface, state)
+            openCamera(state, prepareSurface)
         }
         return activeLens()
     }
 
     @SuppressLint("MissingPermission")
-    fun openCamera(surface: Surface, state: CameraState) {
+    fun openCamera(
+        state: CameraState,
+        prepareSurface: (Size, (Surface) -> Unit) -> Unit
+    ) {
         closeCamera()
-        targetSurface = surface
         val lens = activeLens()
         try {
             val chars = cameraManager.getCameraCharacteristics(lens.cameraId)
             activeCharacteristics = chars
-            currentVideoSize = chooseBestSize(chars, state.resFormat)
-            onSizeSelected(currentVideoSize)
+            val chosenSize = chooseBestSize(chars, state.resFormat)
+            currentVideoSize = chosenSize
+            activeCropRect = computeAspectCropRect(chars, chosenSize)
 
-            cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
-                override fun onOpened(camera: CameraDevice) {
-                    cameraDevice = camera
-                    createSession(camera, surface, state)
-                }
+            // Guarantee SurfaceTexture buffer size matches chosenSize BEFORE opening Camera2 session
+            prepareSurface(chosenSize) { readySurface ->
+                bgHandler.post {
+                    try {
+                        cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
+                            override fun onOpened(camera: CameraDevice) {
+                                cameraDevice = camera
+                                createSession(camera, readySurface, state)
+                            }
 
-                override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
-                }
+                            override fun onDisconnected(camera: CameraDevice) {
+                                camera.close()
+                                cameraDevice = null
+                            }
 
-                override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
+                            override fun onError(camera: CameraDevice, error: Int) {
+                                camera.close()
+                                cameraDevice = null
+                            }
+                        }, bgHandler)
+                    } catch (_: Exception) {}
                 }
-            }, bgHandler)
+            }
         } catch (_: Exception) {}
+    }
+
+    private fun computeAspectCropRect(chars: CameraCharacteristics, targetSize: Size): Rect? {
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
+        val sensorW = active.width().coerceAtLeast(2)
+        val sensorH = active.height().coerceAtLeast(2)
+        val sensorAspect = sensorW.toFloat() / sensorH.toFloat()
+        val targetAspect = targetSize.width.toFloat() / targetSize.height.toFloat()
+
+        return if (targetAspect > sensorAspect) {
+            val cropW = sensorW and 0x7FFFFFFE
+            val cropH = ((cropW / targetAspect).roundToInt() and 0x7FFFFFFE).coerceIn(2, sensorH)
+            val left = active.left + (sensorW - cropW) / 2
+            val top = active.top + (sensorH - cropH) / 2
+            Rect(left, top, left + cropW, top + cropH)
+        } else {
+            val cropH = sensorH and 0x7FFFFFFE
+            val cropW = ((cropH * targetAspect).roundToInt() and 0x7FFFFFFE).coerceIn(2, sensorW)
+            val left = active.left + (sensorW - cropW) / 2
+            val top = active.top + (sensorH - cropH) / 2
+            Rect(left, top, left + cropW, top + cropH)
+        }
     }
 
     fun chooseBestSize(chars: CameraCharacteristics, format: ResFormat): Size {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: return Size(1920, 1080)
-        val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-        if (sizes.isEmpty()) return Size(1920, 1080)
+        val texSizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        if (texSizes.isEmpty()) return Size(1920, 1080)
+        val recSizes = map.getOutputSizes(MediaRecorder::class.java)?.toSet().orEmpty()
+        val common = if (recSizes.isNotEmpty()) texSizes.filter { it in recSizes } else emptyList()
+        val pool = if (common.isNotEmpty()) common else texSizes
 
         return when (format) {
             ResFormat.UHD_4K -> {
-                sizes.firstOrNull { it.width == 3840 && it.height == 2160 }
-                    ?: sizes.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - 16f / 9f) < 0.05f }
+                pool.firstOrNull { it.width == 3840 && it.height == 2160 }
+                    ?: texSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
+                    ?: pool.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
+                        .maxByOrNull { it.width * it.height }
+                    ?: texSizes.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
                         .maxByOrNull { it.width * it.height }
                     ?: Size(1920, 1080)
             }
             ResFormat.FHD -> {
-                sizes.firstOrNull { it.width == 1920 && it.height == 1080 }
-                    ?: sizes.filter { it.width <= 1920 && abs((it.width.toFloat() / it.height) - 16f / 9f) < 0.05f }
+                pool.firstOrNull { it.width == 1920 && it.height == 1080 }
+                    ?: texSizes.firstOrNull { it.width == 1920 && it.height == 1080 }
+                    ?: pool.filter { it.width <= 1920 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
                         .maxByOrNull { it.width * it.height }
                     ?: Size(1920, 1080)
             }
             ResFormat.OPEN_GATE -> {
-                // Largest 4:3 sensor stream within Snapdragon 6 Gen 1 encoder envelope (max 3840 width)
-                sizes.filter {
+                pool.filter {
                     it.width <= 3264 && it.height <= 2448 &&
-                        abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.05f
+                        abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.02f
                 }.maxByOrNull { it.width * it.height }
-                    ?: sizes.firstOrNull { abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.05f }
+                    ?: texSizes.filter {
+                        it.width <= 3264 && it.height <= 2448 &&
+                            abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.02f
+                    }.maxByOrNull { it.width * it.height }
+                    ?: texSizes.firstOrNull { abs((it.width.toFloat() / it.height) - (4f / 3f)) < 0.02f }
                     ?: Size(1920, 1440)
             }
         }
@@ -180,16 +223,18 @@ class Camera2Controller(
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
         val chars = activeCharacteristics ?: return
-        val sensorRect: Rect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val cropRect = activeCropRect
+            ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            ?: return
 
-        val cx = (normX.coerceIn(0f, 1f) * sensorRect.width()).toInt()
-        val cy = (normY.coerceIn(0f, 1f) * sensorRect.height()).toInt()
-        val half = (sensorRect.width() * 0.08f).toInt().coerceAtLeast(80)
+        val cx = cropRect.left + (normX.coerceIn(0f, 1f) * cropRect.width()).toInt()
+        val cy = cropRect.top + (normY.coerceIn(0f, 1f) * cropRect.height()).toInt()
+        val half = (cropRect.width() * 0.08f).toInt().coerceAtLeast(80)
         val focusRect = Rect(
-            (cx - half).coerceAtLeast(0),
-            (cy - half).coerceAtLeast(0),
-            (cx + half).coerceAtMost(sensorRect.width()),
-            (cy + half).coerceAtMost(sensorRect.height())
+            (cx - half).coerceAtLeast(cropRect.left),
+            (cy - half).coerceAtLeast(cropRect.top),
+            (cx + half).coerceAtMost(cropRect.right),
+            (cy + half).coerceAtMost(cropRect.bottom)
         )
         val region = MeteringRectangle(focusRect, MeteringRectangle.METERING_WEIGHT_MAX - 1)
         try {
@@ -203,8 +248,22 @@ class Camera2Controller(
         } catch (_: Exception) {}
     }
 
+    private fun resolveFpsRange(chars: CameraCharacteristics?, targetFps: Int): Range<Int> {
+        val ranges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?: return Range(targetFps, targetFps)
+        ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }?.let { return it }
+        ranges.filter { it.upper == targetFps }.maxByOrNull { it.lower }?.let { return it }
+        ranges.filter { targetFps in it.lower..it.upper }.minByOrNull { it.upper - it.lower }?.let { return it }
+        return ranges.minByOrNull { abs(it.upper - targetFps) } ?: Range(targetFps, targetFps)
+    }
+
     private fun applySettingsToBuilder(builder: CaptureRequest.Builder, s: CameraState) {
         val chars = activeCharacteristics
+
+        // Lock exact sensor crop aspect ratio to prevent 4:3 -> 16:9 squeeze on Qualcomm/Motorola HAL
+        activeCropRect?.let {
+            builder.set(CaptureRequest.SCALER_CROP_REGION, it)
+        }
 
         // Disable artificial phone sharpening & plastic noise reduction
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
@@ -227,7 +286,7 @@ class Camera2Controller(
             expNs = expNs.coerceIn(expRange.lower, expRange.upper)
         }
         builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(s.fps, s.fps))
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
 
         // Manual Kelvin White Balance (RggbChannelVector)
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
@@ -241,7 +300,6 @@ class Camera2Controller(
         } else {
             val minFocusDist = chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            // focusNormalized = 1.0 -> infinity (0 diopters), 0.0 -> closest focus
             val diopters = (1f - s.focusNormalized.coerceIn(0f, 1f)) * minFocusDist
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
         }

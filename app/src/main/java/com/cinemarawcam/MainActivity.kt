@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
@@ -23,7 +24,6 @@ import android.os.Looper
 import android.os.StatFs
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -62,7 +62,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var galleryDialog: GalleryDialog
     private lateinit var sensorManager: SensorManager
 
-    private var cameraSurface: Surface? = null
+    private var isGlReady = false
+    private var surfaceCallbackAdded = false
+    private var lastViewportRect = Rect()
     private var isRecording = false
     private var recStartMs = 0L
     private var clipCounter = 1
@@ -145,7 +147,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val pct = (level * 100) / scale
             val tempC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) / 10
 
-            txtBattery.text = "🔋 $pct%"
+            txtBattery.text = "BAT $pct%"
             txtBattery.setTextColor(
                 when {
                     pct <= 20 -> Color.parseColor("#F87171")
@@ -155,10 +157,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
             updateStorageAndTemp(tempC)
 
-            // Safe auto-stop at 2% battery to prevent corrupt MP4
             if (pct <= 2 && isRecording) {
                 stopRecordingSafely()
-                Toast.makeText(this@MainActivity, "Batería crítica (2%): clip guardado de forma segura", Toast.LENGTH_LONG).show()
+                Toast.makeText(this@MainActivity, "Bater\u00EDa cr\u00EDtica (2%): clip guardado de forma segura", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -174,14 +175,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             refreshGalleryButton(clips)
         }
 
-        cameraController = Camera2Controller(this) { size ->
-            glRenderer.updateSensorSize(size.width, size.height)
-        }
+        cameraController = Camera2Controller(this)
 
         glRenderer = GlCinemaRenderer(
             stateProvider = { state },
             onHistogramReady = { bins -> histogramView.updateBins(bins) },
-            onViewportChanged = { rect -> gridView.setViewport(rect) }
+            onViewportChanged = { rect ->
+                lastViewportRect = Rect(rect)
+                gridView.setViewport(rect)
+            }
         )
 
         recorder = CinemaRecorder(
@@ -193,7 +195,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         txtDropFrames.text = "0 DF"
                         txtDropFrames.setTextColor(Color.parseColor("#34D399"))
                     } else {
-                        txtDropFrames.text = "⚠ $df DF"
+                        txtDropFrames.text = "! $df DF"
                         txtDropFrames.setTextColor(Color.parseColor("#F87171"))
                     }
                 }
@@ -260,7 +262,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             initCameraPipeline()
             recorder.startAudioMonitor()
         } else {
-            Toast.makeText(this, "Se requieren permisos de Cámara y Micrófono", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Se requieren permisos de C\u00E1mara y Micr\u00F3fono", Toast.LENGTH_LONG).show()
         }
     }
 
@@ -277,33 +279,42 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
     }
 
+    private fun openActiveCamera() {
+        if (!isGlReady) return
+        cameraController.openCamera(state) { chosenSize, onSurfaceReady ->
+            glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height) { readySurf ->
+                onSurfaceReady(readySurf)
+            }
+        }
+        syncLensLabels()
+    }
+
     private fun initCameraPipeline() {
+        if (surfaceCallbackAdded) return
+        surfaceCallbackAdded = true
+
         surfaceView.holder.addCallback(object : SurfaceHolder.Callback {
             override fun surfaceCreated(holder: SurfaceHolder) {
-                glRenderer.initPreview(holder.surface, surfaceView.width, surfaceView.height) { camSurf ->
-                    cameraSurface = camSurf
-                    runOnUiThread {
-                        cameraController.openCamera(camSurf, state)
-                        syncLensLabels()
-                    }
+                glRenderer.initPreview(holder.surface, surfaceView.width, surfaceView.height) {
+                    isGlReady = true
+                    runOnUiThread { openActiveCamera() }
                 }
             }
 
             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                glRenderer.updatePreviewSize(width, height)
+                glRenderer.updatePreviewSurface(holder.surface, width, height)
             }
 
             override fun surfaceDestroyed(holder: SurfaceHolder) {
+                isGlReady = false
                 cameraController.closeCamera()
             }
         })
+
         if (surfaceView.holder.surface?.isValid == true && surfaceView.width > 0) {
-            glRenderer.initPreview(surfaceView.holder.surface, surfaceView.width, surfaceView.height) { camSurf ->
-                cameraSurface = camSurf
-                runOnUiThread {
-                    cameraController.openCamera(camSurf, state)
-                    syncLensLabels()
-                }
+            glRenderer.initPreview(surfaceView.holder.surface, surfaceView.width, surfaceView.height) {
+                isGlReady = true
+                runOnUiThread { openActiveCamera() }
             }
         }
     }
@@ -314,7 +325,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val fileName = ClipNaming.buildFileName(clipCounter, state.colorProfile, state.resFormat)
             val encSurface = recorder.startRecording(cameraController.currentVideoSize, state, fileName)
             if (encSurface == null) {
-                Toast.makeText(this, "No se pudo iniciar la grabación", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "No se pudo iniciar la grabaci\u00F3n", Toast.LENGTH_SHORT).show()
                 return
             }
             isRecording = true
@@ -351,12 +362,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         galleryDialog.loadClips { clips -> refreshGalleryButton(clips) }
     }
 
-    // ================= SENSOR (HORIZON LEVEL 0°) =================
+    // ================= SENSOR (HORIZON LEVEL) =================
     override fun onSensorChanged(event: SensorEvent?) {
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER || !state.horizonLevel) return
         val ax = event.values[0]
         val ay = event.values[1]
-        // Landscape roll angle
         val deg = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat() - 90f
         val normalized = when {
             deg < -180f -> deg + 360f
@@ -373,22 +383,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val am = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
         val found = mutableListOf(
-            AudioInputOption("int", "INT", "Interno (Estéreo)", "48 kHz · 256 kbps AAC", null)
+            AudioInputOption("int", "INT", "Interno (Est\u00E9reo)", "48 kHz \u00B7 256 kbps AAC", null)
         )
         for (dev in inputs) {
             when (dev.type) {
                 AudioDeviceInfo.TYPE_USB_DEVICE,
                 AudioDeviceInfo.TYPE_USB_HEADSET -> {
                     val label = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "USB-C Mic"
-                    found.add(AudioInputOption("usb_${dev.id}", "USB-C", label, "Detectado · Audio USB", dev))
+                    found.add(AudioInputOption("usb_${dev.id}", "USB-C", label, "Detectado \u00B7 Audio USB", dev))
                 }
                 AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
                 AudioDeviceInfo.TYPE_BLE_HEADSET -> {
                     val label = dev.productName?.toString()?.takeIf { it.isNotBlank() } ?: "Bluetooth Mic"
-                    found.add(AudioInputOption("bt_${dev.id}", "BT", label, "Micrófono Bluetooth", dev))
+                    found.add(AudioInputOption("bt_${dev.id}", "BT", label, "Micr\u00F3fono Bluetooth", dev))
                 }
                 AudioDeviceInfo.TYPE_WIRED_HEADSET -> {
-                    found.add(AudioInputOption("jack_${dev.id}", "EXT", "Micrófono TRRS", "Entrada por cable", dev))
+                    found.add(AudioInputOption("jack_${dev.id}", "EXT", "Micr\u00F3fono TRRS", "Entrada por cable", dev))
                 }
             }
         }
@@ -421,7 +431,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ================= UI BUILDER (MATCHES APPROVED PROTOTYPE) =================
+    // ================= UI BUILDER =================
     private fun buildUi() {
         rootLayout = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
@@ -437,8 +447,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (ev.action == MotionEvent.ACTION_UP) {
                     audioPopover.visibility = View.GONE
                     if (state.autoFocus && !state.aeAfLocked) {
-                        cameraController.triggerTapToFocus(ev.x / v.width, ev.y / v.height, state)
-                        Toast.makeText(this@MainActivity, "Enfoque fijado", Toast.LENGTH_SHORT).show()
+                        val vp = lastViewportRect
+                        val nx = if (!vp.isEmpty) ((ev.x - vp.left) / vp.width().toFloat()) else (ev.x / v.width.toFloat())
+                        val ny = if (!vp.isEmpty) ((ev.y - vp.top) / vp.height().toFloat()) else (ev.y / v.height.toFloat())
+                        if (nx in 0f..1f && ny in 0f..1f) {
+                            cameraController.triggerTapToFocus(nx, ny, state)
+                            Toast.makeText(this@MainActivity, "Enfoque fijado", Toast.LENGTH_SHORT).show()
+                        }
                     }
                 }
                 true
@@ -495,7 +510,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         rootLayout.addView(txtOgBadge)
 
-        // 5. TOP BAR
+        // 5. TOP BAR (Fixed WRAP_CONTENT layout so OIS + Telemetry never clip)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
@@ -512,9 +527,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        btnResFps = makeHudBtn("4K · 24 ▾", false) { showResFpsMenu() }
-        btnBitrate = makeHudBtn("10b · 100M ▾", false) { showBitrateMenu() }
-        btnProfile = makeHudBtn("S-LOG3 ▾", true) { showProfileMenu() }
+        btnResFps = makeHudBtn("4K \u00B7 24 \u25BE", false) { showResFpsMenu() }
+        btnBitrate = makeHudBtn("10b \u00B7 100M \u25BE", false) { showBitrateMenu() }
+        btnProfile = makeHudBtn("S-LOG3 \u25BE", true) { showProfileMenu() }
         btnLut709 = makeHudBtn("709", false) {
             if (state.colorProfile != ColorProfile.REC_709) {
                 state.monitorAssist = if (state.monitorAssist == MonitorAssist.LUT_709) MonitorAssist.NONE else MonitorAssist.LUT_709
@@ -529,6 +544,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist).forEach {
+            it.isSingleLine = true
             topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 rightMargin = dp(5)
             })
@@ -537,10 +553,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val topRightCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         val topRightRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         btnOis = makeHudBtn("OIS: OFF", false) {
@@ -548,23 +572,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             state.stabMode = modes[(state.stabMode.ordinal + 1) % modes.size]
             cameraController.updateRepeatingRequest(state)
             syncTopBarLabels()
-        }
+        }.apply { isSingleLine = true }
 
         val telemetryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(8), dp(4), dp(8), dp(4))
             background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 7)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
         txtStorageTemp = TextView(this).apply {
-            text = "128GB | 34°C | "
+            text = "128GB | 34\u00B0C | "
             textSize = 9.5f
+            isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#D4D4D8"))
         }
         txtTimecode = TextView(this).apply {
             text = "00:00:00:00"
             textSize = 10f
+            isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -572,6 +602,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         txtDropFrames = TextView(this).apply {
             text = "0 DF"
             textSize = 8.5f
+            isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
@@ -591,8 +622,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         topRightRow.addView(telemetryPill)
 
         txtBattery = TextView(this).apply {
-            text = "🔋 84%"
+            text = "BAT 84%"
             textSize = 9f
+            isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
@@ -609,12 +641,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         topBar.addView(topRightCol)
         rootLayout.addView(topBar)
 
-        // 6. COLLAPSIBLE MONITORING TOOLS DRAWER (HIDDEN BY DEFAULT -> CAMERA+GEAR ICON)
+        // 6. COLLAPSIBLE MONITORING TOOLS DRAWER
         toolsEdgeBtn = TextView(this).apply {
-            text = "📷⚙"
-            textSize = 13f
+            text = "TOOLS"
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F59E0B"))
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setPadding(dp(8), dp(9), dp(8), dp(9))
             background = makeHudDrawable("#CC0A0A0D", "#33FFFFFF", 8)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -667,7 +701,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         listOf(btnFc, btnZeb, btnPeak, btnGrid, btnLvl).forEach { toolsCol.addView(it) }
 
         val btnCollapseTools = TextView(this).apply {
-            text = "‹"
+            text = "\u2039"
             textSize = 14f
             setTextColor(Color.parseColor("#A1A1AA"))
             gravity = Gravity.CENTER
@@ -683,7 +717,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         // 7. COLLAPSIBLE FUJIFILM-STYLE TRANSLUCENT HISTOGRAM (BOTTOM-LEFT)
         histEdgeBtn = TextView(this).apply {
-            text = "HIST ›"
+            text = "HIST \u203A"
             textSize = 9f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#F59E0B"))
@@ -715,7 +749,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = LinearLayout.LayoutParams(dp(122), dp(50))
         }
         val btnCollapseHist = TextView(this).apply {
-            text = "‹"
+            text = "\u2039"
             textSize = 13f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -783,7 +817,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             minWidth = dp(48)
             gravity = Gravity.END
         }
-        val btnCloseSlider = makeHudBtn("✕", false) {
+        val btnCloseSlider = makeHudBtn("\u2715", false) {
             activeSliderKey = null
             sliderPanel.visibility = View.GONE
         }
@@ -805,15 +839,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ).apply { bottomMargin = dp(10) }
         }
         btnLens = makeManualCell("LENS", "1x", true) {
-            val surf = cameraSurface ?: return@makeManualCell
-            if (isRecording) return@makeManualCell
-            cameraController.switchLens(surf, state)
+            if (isRecording || !isGlReady) return@makeManualCell
+            cameraController.switchLens(state) { chosenSize, onSurfaceReady ->
+                glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height) { readySurf ->
+                    onSurfaceReady(readySurf)
+                }
+            }
             syncLensLabels()
         }
         txtIris = makeManualCell("IRIS", "f/1.88", false) {}
         btnIso = makeManualCell("ISO", "400", false) { openInlineSlider("ISO") }
         btnShutter = makeManualCell("SHUTTER", "1/48s", false) { openInlineSlider("SHUTTER") }
-        btnLock180 = makeHudBtn("180°", true) {
+        btnLock180 = makeHudBtn("180\u00B0", true) {
             state.lock180 = !state.lock180
             if (state.lock180) state.shutterDenom = state.fps * 2
             cameraController.updateRepeatingRequest(state)
@@ -822,7 +859,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnWb = makeManualCell("WB", "5600K", false) {
             if (!state.wbLocked) openInlineSlider("WB")
         }
-        btnWbLock = makeHudBtn("🔓", false) {
+        btnWbLock = makeHudBtn("AWB", false) {
             state.wbLocked = !state.wbLocked
             if (state.wbLocked && activeSliderKey == "WB") {
                 activeSliderKey = null
@@ -838,7 +875,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         rootLayout.addView(manualBar)
 
-        // 9. BOTTOM-RIGHT HORIZONTAL AUDIO MODULE + POPOVER (SOURCES, MUTE, GAIN)
+        // 9. BOTTOM-RIGHT HORIZONTAL AUDIO MODULE + POPOVER
         val audioBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -853,7 +890,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         vuMeterView = HorizontalVuMeterView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(116), dp(42))
         }
-        btnAudioSrc = makeHudBtn("INT ▴", true) {
+        btnAudioSrc = makeHudBtn("INT \u25B4", true) {
             audioPopover.visibility = if (audioPopover.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (audioPopover.visibility == View.VISIBLE) scanAudioDevices()
         }
@@ -881,7 +918,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setTextColor(Color.parseColor("#A1A1AA"))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        audioHeader.addView(makeHudBtn("↻ Escanear", false) { scanAudioDevices() })
+        audioHeader.addView(makeHudBtn("\u21BB Escanear", false) { scanAudioDevices() })
         audioPopover.addView(audioHeader)
 
         audioSourceListCol = LinearLayout(this).apply {
@@ -1056,8 +1093,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val pairs = mutableListOf<Pair<ResFormat, Int>>()
         for (fmt in ResFormat.values()) {
             for (fps in fmt.fpsOptions) {
-                val mark = if (state.resFormat == fmt && state.fps == fps) "● " else "   "
-                menu.menu.add(0, itemId++, 0, "$mark${fmt.shortLabel} · ${fps} fps")
+                val mark = if (state.resFormat == fmt && state.fps == fps) "\u25CF " else "   "
+                menu.menu.add(0, itemId++, 0, "$mark${fmt.shortLabel} \u00B7 ${fps} fps")
                 pairs.add(fmt to fps)
             }
         }
@@ -1067,9 +1104,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             state.resFormat = fmt
             state.fps = fps
             if (state.lock180) state.shutterDenom = fps * 2
-            val surf = cameraSurface
-            if (fmtChanged && surf != null) {
-                cameraController.openCamera(surf, state)
+            if (fmtChanged && isGlReady) {
+                openActiveCamera()
             } else {
                 cameraController.updateRepeatingRequest(state)
             }
@@ -1083,15 +1119,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (isRecording) return
         val menu = PopupMenu(this, btnBitrate)
         val options = listOf(
-            Triple("10-bit · 50M", true, 50),
-            Triple("10-bit · 80M", true, 80),
-            Triple("10-bit · 100M", true, 100),
-            Triple("10-bit · 150M", true, 150),
-            Triple("8-bit · 80M", false, 80),
-            Triple("8-bit · 100M", false, 100)
+            Triple("10-bit \u00B7 50M", true, 50),
+            Triple("10-bit \u00B7 80M", true, 80),
+            Triple("10-bit \u00B7 100M", true, 100),
+            Triple("10-bit \u00B7 150M", true, 150),
+            Triple("8-bit \u00B7 80M", false, 80),
+            Triple("8-bit \u00B7 100M", false, 100)
         )
         options.forEachIndexed { idx, (label, is10, mbps) ->
-            val mark = if (state.prefer10Bit == is10 && state.bitrateMbps == mbps) "● " else "   "
+            val mark = if (state.prefer10Bit == is10 && state.bitrateMbps == mbps) "\u25CF " else "   "
             menu.menu.add(0, idx, 0, "$mark$label")
         }
         menu.setOnMenuItemClickListener { item ->
@@ -1108,7 +1144,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val menu = PopupMenu(this, btnProfile)
         val profiles = ColorProfile.values()
         profiles.forEachIndexed { idx, p ->
-            val mark = if (state.colorProfile == p) "● " else "   "
+            val mark = if (state.colorProfile == p) "\u25CF " else "   "
             menu.menu.add(0, idx, 0, "$mark${p.label} (${p.subtitle})")
         }
         menu.setOnMenuItemClickListener { item ->
@@ -1132,7 +1168,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         when (key) {
             "ISO" -> {
                 sliderTitle.text = "ISO"
-                sliderBar.max = 62 // 100..3200 step 50
+                sliderBar.max = 62
                 sliderBar.progress = ((state.iso - 100) / 50).coerceIn(0, 62)
                 sliderVal.text = "${state.iso}"
             }
@@ -1144,7 +1180,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             "WB" -> {
                 sliderTitle.text = "KELVIN"
-                sliderBar.max = 52 // 2800..8000 step 100
+                sliderBar.max = 52
                 sliderBar.progress = ((state.kelvin - 2800) / 100).coerceIn(0, 52)
                 sliderVal.text = "${state.kelvin}K"
             }
@@ -1164,11 +1200,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun syncTopBarLabels() {
-        btnResFps.text = "${state.resFormat.shortLabel} · ${state.fps} ▾"
+        btnResFps.text = "${state.resFormat.shortLabel} \u00B7 ${state.fps} \u25BE"
         txtOgBadge.visibility = if (state.resFormat == ResFormat.OPEN_GATE) View.VISIBLE else View.GONE
         val bTag = if (state.prefer10Bit) "10b" else "8b"
-        btnBitrate.text = "$bTag · ${state.bitrateMbps}M ▾"
-        btnProfile.text = "${state.colorProfile.label} ▾"
+        btnBitrate.text = "$bTag \u00B7 ${state.bitrateMbps}M \u25BE"
+        btnProfile.text = "${state.colorProfile.label} \u25BE"
 
         val isLog = state.colorProfile != ColorProfile.REC_709
         setActiveAmber(btnLut709, isLog && state.monitorAssist == MonitorAssist.LUT_709)
@@ -1176,7 +1212,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         if (isLog && state.monitorAssist != MonitorAssist.NONE) {
             val mon = if (state.monitorAssist == MonitorAssist.LUT_709) "LUT REC.709" else "GAMMA ASSIST (NO LUT)"
-            txtRecLogBanner.text = "REC: ${state.colorProfile.label} • MONITOR: $mon"
+            txtRecLogBanner.text = "REC: ${state.colorProfile.label} \u2022 MONITOR: $mon"
             txtRecLogBanner.visibility = View.VISIBLE
         } else {
             txtRecLogBanner.visibility = View.GONE
@@ -1211,7 +1247,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnShutter.text = "SHUTTER\n1/${state.shutterDenom}s"
         setActiveAmber(btnLock180, state.lock180)
         btnWb.text = "WB\n${state.kelvin}K"
-        btnWbLock.text = if (state.wbLocked) "🔒" else "🔓"
+        btnWbLock.text = if (state.wbLocked) "LOCK" else "FREE"
         setActiveAmber(btnWbLock, state.wbLocked)
     }
 
@@ -1224,10 +1260,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun syncAudioTagUi() {
         val opt = audioOptions.firstOrNull { it.id == activeAudioId }
         if (state.audioMuted) {
-            btnAudioSrc.text = "MUTE ▴"
+            btnAudioSrc.text = "MUTE \u25B4"
             setActiveRed(btnAudioSrc, true)
         } else {
-            btnAudioSrc.text = "${opt?.tag ?: "INT"} ▴"
+            btnAudioSrc.text = "${opt?.tag ?: "INT"} \u25B4"
             setActiveAmber(btnAudioSrc, true)
         }
         setActiveRed(btnAudioMute, state.audioMuted)
@@ -1238,7 +1274,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun updateStorageAndTemp(tempC: Int) {
         val stat = StatFs(Environment.getDataDirectory().path)
         val freeGb = (stat.availableBytes / (1024L * 1024L * 1024L)).toInt()
-        txtStorageTemp.text = "${freeGb}GB | ${tempC}°C | "
+        txtStorageTemp.text = "${freeGb}GB | ${tempC}\u00B0C | "
     }
 
     private fun refreshGalleryButton(clips: List<RecordedClip>) {
