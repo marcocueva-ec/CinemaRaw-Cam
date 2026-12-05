@@ -23,6 +23,7 @@ import kotlin.math.roundToInt
 class GlCinemaRenderer(
     private val stateProvider: () -> CameraState,
     private val displayRotationProvider: () -> Int,
+    private val histogramVisibleProvider: () -> Boolean,
     private val onHistogramReady: (IntArray) -> Unit,
     private val onViewportChanged: (Rect) -> Unit
 ) {
@@ -41,6 +42,8 @@ class GlCinemaRenderer(
 
     private var program = 0
     private var oesTexId = 0
+    private var histFbo = 0
+    private var histTex = 0
     private var surfaceTexture: SurfaceTexture? = null
     private var cameraInputSurface: Surface? = null
 
@@ -59,7 +62,7 @@ class GlCinemaRenderer(
     private val eglDimTmp = IntArray(1)
     private val isReleased = AtomicBoolean(false)
     private var frameCounter = 0
-    private var onFrameEncodedCallback: (() -> Unit)? = null
+    private var onFrameEncodedCallback: ((Long) -> Unit)? = null
 
     private val histSampleW = 32
     private val histSampleH = 18
@@ -112,6 +115,8 @@ class GlCinemaRenderer(
                 GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_S, GLES30.GL_CLAMP_TO_EDGE)
                 GLES30.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES30.GL_TEXTURE_WRAP_T, GLES30.GL_CLAMP_TO_EDGE)
 
+                setupHistogramFbo()
+
                 surfaceTexture = SurfaceTexture(oesTexId).apply {
                     setDefaultBufferSize(sensorWidth, sensorHeight)
                     setOnFrameAvailableListener({ renderFrame() }, glHandler)
@@ -121,6 +126,30 @@ class GlCinemaRenderer(
             notifyViewportIfChanged(computeViewportRect(currentDesiredAngle()))
             onReady()
         }
+    }
+
+    private fun setupHistogramFbo() {
+        val texArr = IntArray(1)
+        GLES30.glGenTextures(1, texArr, 0)
+        histTex = texArr[0]
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, histTex)
+        GLES30.glTexImage2D(
+            GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA,
+            histSampleW, histSampleH, 0,
+            GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+        )
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_NEAREST)
+        GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_NEAREST)
+
+        val fboArr = IntArray(1)
+        GLES30.glGenFramebuffers(1, fboArr, 0)
+        histFbo = fboArr[0]
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+        GLES30.glFramebufferTexture2D(
+            GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+            GLES30.GL_TEXTURE_2D, histTex, 0
+        )
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
     }
 
     fun updatePreviewSurface(previewSurface: Surface, width: Int, height: Int) {
@@ -170,7 +199,7 @@ class GlCinemaRenderer(
         return eglDimTmp[0]
     }
 
-    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, onFrameSent: () -> Unit) {
+    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, onFrameSent: (Long) -> Unit) {
         glHandler.post {
             detachEncoderSurfaceInternal()
             encoderWidth = width
@@ -179,6 +208,13 @@ class GlCinemaRenderer(
             if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
                 val attrs = intArrayOf(EGL14.EGL_NONE)
                 encoderEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, attrs, 0)
+                if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+                    EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
+                    EGL14.eglSwapInterval(eglDisplay, 0)
+                    if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+                    }
+                }
             }
         }
     }
@@ -270,14 +306,6 @@ class GlCinemaRenderer(
         val st = surfaceTexture ?: return
 
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
-
-        val realW = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_WIDTH)
-        val realH = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_HEIGHT)
-        if (realW > 0 && realH > 0 && (realW != previewWidth || realH != previewHeight)) {
-            previewWidth = realW
-            previewHeight = realH
-        }
-
         st.updateTexImage()
         st.getTransformMatrix(stMatrix)
         val timestampNs = st.timestamp
@@ -289,7 +317,7 @@ class GlCinemaRenderer(
         val vp = computeViewportRect(desiredAngle)
         notifyViewportIfChanged(vp)
 
-        // PASS 1: Preview Surface (exact 1:1 orientation & aspect ratio, black pillarboxes)
+        // PASS 1: Preview Surface (zero IPC, exact 1:1 orientation & aspect ratio)
         GLES30.glViewport(0, 0, previewWidth, previewHeight)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -297,16 +325,11 @@ class GlCinemaRenderer(
         val glBottom = previewHeight - vp.bottom
         GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
         drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
-
-        frameCounter++
-        if (frameCounter % 4 == 0 && vp.width() >= histSampleW && vp.height() >= histSampleH) {
-            sampleHistogram(vp.left, glBottom, vp.width(), vp.height())
-        }
-
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
         // PASS 2: Video Encoder Surface (pure Log / Rec.709, upright landscape, zero overlays)
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+        val recordingNow = encoderEglSurface != EGL14.EGL_NO_SURFACE
+        if (recordingNow) {
             val encDisplayDeg = if (displayDeg == 270) 270 else 90
             val encDesiredAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
             val encTexMat = buildFinalTexMatrix(encDesiredAngle)
@@ -316,8 +339,15 @@ class GlCinemaRenderer(
             drawQuad(state, isPreview = 0, encoderWidth, encoderHeight, encTexMat)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, timestampNs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
-            onFrameEncodedCallback?.invoke()
+            onFrameEncodedCallback?.invoke(timestampNs)
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+        }
+
+        // PASS 3: Ultra-lightweight 32x18 offscreen FBO histogram (never stalls main swapchain)
+        frameCounter++
+        val histPeriod = if (recordingNow) 24 else 12
+        if (frameCounter % histPeriod == 0 && histogramVisibleProvider()) {
+            sampleHistogramFbo(state, previewTexMat)
         }
     }
 
@@ -344,11 +374,15 @@ class GlCinemaRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
-    private fun sampleHistogram(vpLeft: Int, vpBottom: Int, vpW: Int, vpH: Int) {
-        val sampleX = vpLeft + (vpW - histSampleW) / 2
-        val sampleY = vpBottom + (vpH - histSampleH) / 2
+    private fun sampleHistogramFbo(state: CameraState, texMatrix: FloatArray) {
+        if (histFbo == 0) return
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
+        GLES30.glViewport(0, 0, histSampleW, histSampleH)
+        drawQuad(state, isPreview = 0, histSampleW, histSampleH, texMatrix)
         histBuffer.position(0)
-        GLES30.glReadPixels(sampleX, sampleY, histSampleW, histSampleH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histBuffer)
+        GLES30.glReadPixels(0, 0, histSampleW, histSampleH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histBuffer)
+        GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
         val bins = IntArray(64)
         val total = histSampleW * histSampleH
         for (i in 0 until total) {
@@ -417,6 +451,8 @@ class GlCinemaRenderer(
         glHandler.post {
             detachEncoderSurfaceInternal()
             destroyPreviewSurface()
+            if (histFbo != 0) GLES30.glDeleteFramebuffers(1, intArrayOf(histFbo), 0)
+            if (histTex != 0) GLES30.glDeleteTextures(1, intArrayOf(histTex), 0)
             cameraInputSurface?.release()
             surfaceTexture?.release()
             if (program != 0) GLES30.glDeleteProgram(program)

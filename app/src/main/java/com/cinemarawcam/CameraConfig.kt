@@ -16,7 +16,7 @@ enum class ColorProfile(
     APPLE_LOG_2(5, "Apple Log 2", "Apple Wide Gamut", "AL2"),
     LOGC3(2, "ARRI LogC3", "EI 800 Wide Gamut", "LC3"),
     C_LOG2(3, "Canon Log 2", "Cinema Gamut", "CL2"),
-    REC_709(0, "REC.709", "Estándar Directo", "709")
+    REC_709(0, "REC.709", "Est\u00E1ndar Directo", "709")
 }
 
 enum class MonitorAssist(val shaderIndex: Int) {
@@ -49,7 +49,8 @@ data class LensInfo(
     val tag: String,
     val focalMm: Float,
     val aperture: Float,
-    val sensorName: String
+    val sensorName: String,
+    val zoomRatio: Float = 1.0f
 )
 
 data class AudioInputOption(
@@ -69,7 +70,7 @@ data class CameraState(
     var monitorAssist: MonitorAssist = MonitorAssist.NONE,
     var stabMode: StabMode = StabMode.OFF,
     var falseColor: Boolean = false,
-    var zebraMode: Int = 0, // 0: Off, 1: 70%, 2: 95%
+    var zebraMode: Int = 0,
     var focusPeaking: Boolean = false,
     var gridMode: GridMode = GridMode.OFF,
     var horizonLevel: Boolean = false,

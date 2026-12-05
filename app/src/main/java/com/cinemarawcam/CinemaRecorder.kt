@@ -50,9 +50,10 @@ class CinemaRecorder(
     @Volatile var audioGainDb: Int = 0
     @Volatile var preferredDevice: AudioDeviceInfo? = null
 
-    private var lastFrameMs = 0L
-    private var expectedFrameIntervalMs = 42L
+    private var lastFrameNs = 0L
+    private var expectedFrameIntervalNs = 41_666_667L
     private var droppedCount = 0
+    private var lastVuReportMs = 0L
 
     @Volatile private var monitorAudioRecord: AudioRecord? = null
 
@@ -116,13 +117,12 @@ class CinemaRecorder(
     ): Surface? {
         if (!isRecording.compareAndSet(false, true)) return null
         droppedCount = 0
-        lastFrameMs = 0L
-        expectedFrameIntervalMs = (1000L / state.fps.coerceAtLeast(1))
+        lastFrameNs = 0L
+        expectedFrameIntervalNs = 1_000_000_000L / state.fps.coerceAtLeast(1).toLong()
         videoTrackIndex = -1
         audioTrackIndex = -1
         muxerStarted = false
 
-        // 1. Setup Video HEVC Encoder (10-bit preferred with automatic 8-bit fallback)
         var actual10Bit = state.prefer10Bit
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -150,7 +150,6 @@ class CinemaRecorder(
         vCodec.start()
         videoCodec = vCodec
 
-        // 2. Setup Audio AAC 48kHz 256kbps Encoder
         val sampleRate = 48000
         val channels = 2
         val aFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
@@ -163,19 +162,16 @@ class CinemaRecorder(
         aCodec.start()
         audioCodec = aCodec
 
-        // 3. Setup MediaMuxer targeting DCIM/CinemaRawCam/YYYY-MM-DD/MXXXX_AAMMDD_PP.MP4
         muxer = createMediaMuxer(fileName)
         if (muxer == null) {
             stopRecording()
             return null
         }
 
-        // 4. Start Video Drain Thread
         thread(name = "VideoEncoderDrain") {
             drainVideoEncoder(vCodec)
         }
 
-        // 5. Start Audio Capture & Encode Thread
         thread(name = "AudioEncoderLoop") {
             recordAndEncodeAudio(aCodec, sampleRate, channels)
         }
@@ -183,18 +179,17 @@ class CinemaRecorder(
         return inputSurface
     }
 
-    fun onVideoFrameRendered() {
+    fun onVideoFrameRendered(timestampNs: Long) {
         if (!isRecording.get()) return
-        val now = System.currentTimeMillis()
-        if (lastFrameMs > 0L) {
-            val delta = now - lastFrameMs
-            if (delta > expectedFrameIntervalMs * 2L) {
-                val lost = ((delta / expectedFrameIntervalMs) - 1).toInt().coerceAtLeast(1)
+        if (lastFrameNs > 0L && timestampNs > lastFrameNs) {
+            val deltaNs = timestampNs - lastFrameNs
+            if (deltaNs > (expectedFrameIntervalNs * 1.85).toLong()) {
+                val lost = ((deltaNs / expectedFrameIntervalNs) - 1L).toInt().coerceAtLeast(1)
                 droppedCount += lost
                 onDroppedFrames(droppedCount)
             }
         }
-        lastFrameMs = now
+        lastFrameNs = timestampNs
     }
 
     fun stopRecording(): Uri? {
@@ -398,6 +393,10 @@ class CinemaRecorder(
     }
 
     private fun computeAndReportVu(pcm: ShortArray, count: Int, channels: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastVuReportMs < 55L) return
+        lastVuReportMs = now
+
         if (audioMuted) {
             onVuLevel(0f, 0f)
             return
@@ -419,7 +418,6 @@ class CinemaRecorder(
         val rmsR = sqrt(sumR / n).coerceAtLeast(1e-6)
         val dbL = (20.0 * log10(rmsL)).toFloat()
         val dbR = (20.0 * log10(rmsR)).toFloat()
-        // Normalize -45dB..0dB -> 0f..1f
         val normL = ((dbL + 45f) / 45f).coerceIn(0f, 1f)
         val normR = ((dbR + 45f) / 45f).coerceIn(0f, 1f)
         onVuLevel(normL, normR)

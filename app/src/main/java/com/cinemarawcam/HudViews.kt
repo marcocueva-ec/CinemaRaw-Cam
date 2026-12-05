@@ -1,5 +1,6 @@
 package com.cinemarawcam
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -10,7 +11,10 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.os.Handler
+import android.os.Looper
 import android.view.View
+import android.view.animation.DecelerateInterpolator
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -83,6 +87,131 @@ class FujiHistogramView(context: Context) : View(context) {
 }
 
 /**
+ * Cinema Touch-to-Focus Reticle with animated snap-in brackets & green lock feedback.
+ */
+class FocusReticleView(context: Context) : View(context) {
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var fx = -1f
+    private var fy = -1f
+    private var animScale = 1f
+    private var reticleAlpha = 0f
+    private var focusedLocked = false
+    private var labelText = "AF"
+
+    private val density = context.resources.displayMetrics.density
+    private var scaleAnim: ValueAnimator? = null
+    private var fadeAnim: ValueAnimator? = null
+
+    private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 2.4f * density
+        strokeCap = Paint.Cap.SQUARE
+    }
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(130, 0, 0, 0)
+        style = Paint.Style.STROKE
+        strokeWidth = 4.4f * density
+        strokeCap = Paint.Cap.SQUARE
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 10f * density
+        textAlign = Paint.Align.CENTER
+        isFakeBoldText = true
+    }
+
+    private val hideRunnable = Runnable {
+        fadeAnim?.cancel()
+        fadeAnim = ValueAnimator.ofFloat(reticleAlpha, 0f).apply {
+            duration = 320L
+            addUpdateListener {
+                reticleAlpha = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+    }
+
+    fun showAt(x: Float, y: Float) {
+        uiHandler.removeCallbacks(hideRunnable)
+        fadeAnim?.cancel()
+        scaleAnim?.cancel()
+        fx = x
+        fy = y
+        focusedLocked = false
+        labelText = "AF"
+        reticleAlpha = 1f
+
+        scaleAnim = ValueAnimator.ofFloat(1.38f, 1.0f).apply {
+            duration = 190L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener {
+                animScale = it.animatedValue as Float
+                invalidate()
+            }
+            start()
+        }
+        uiHandler.postDelayed(hideRunnable, 2200L)
+        invalidate()
+    }
+
+    fun markFocused(locked: Boolean) {
+        if (reticleAlpha <= 0.01f) return
+        focusedLocked = locked
+        labelText = if (locked) "AF LOCK" else "AF"
+        uiHandler.removeCallbacks(hideRunnable)
+        uiHandler.postDelayed(hideRunnable, 1300L)
+        invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        if (reticleAlpha <= 0.01f || fx < 0f || fy < 0f) return
+
+        val baseHalf = 30f * density * animScale
+        val cornerLen = 11f * density * animScale
+        val a = (reticleAlpha * 255f).toInt().coerceIn(0, 255)
+        val mainColor = if (focusedLocked) {
+            Color.argb(a, 52, 211, 153) // Emerald green
+        } else {
+            Color.argb(a, 251, 191, 36) // Cinema amber
+        }
+
+        bracketPaint.color = mainColor
+        dotPaint.color = mainColor
+        textPaint.color = mainColor
+        shadowPaint.alpha = (reticleAlpha * 120f).toInt().coerceIn(0, 255)
+
+        val l = fx - baseHalf
+        val t = fy - baseHalf
+        val r = fx + baseHalf
+        val b = fy + baseHalf
+
+        fun drawBrackets(p: Paint) {
+            // Top-Left
+            canvas.drawLine(l, t, l + cornerLen, t, p)
+            canvas.drawLine(l, t, l, t + cornerLen, p)
+            // Top-Right
+            canvas.drawLine(r - cornerLen, t, r, t, p)
+            canvas.drawLine(r, t, r, t + cornerLen, p)
+            // Bottom-Left
+            canvas.drawLine(l, b - cornerLen, l, b, p)
+            canvas.drawLine(l, b, l + cornerLen, b, p)
+            // Bottom-Right
+            canvas.drawLine(r - cornerLen, b, r, b, p)
+            canvas.drawLine(r, b - cornerLen, r, b, p)
+        }
+
+        drawBrackets(shadowPaint)
+        drawBrackets(bracketPaint)
+        canvas.drawCircle(fx, fy, 2.5f * density, dotPaint)
+        canvas.drawText(labelText, fx, b + 14f * density, textPaint)
+    }
+}
+
+/**
  * Reference guidelines overlay (3x3, 2.35:1, 2.39:1 REF NO CROP) strictly matched to active sensor viewport.
  */
 class ReferenceGridView(context: Context) : View(context) {
@@ -149,7 +278,7 @@ class ReferenceGridView(context: Context) : View(context) {
 }
 
 /**
- * Artificial Horizon Level (0°) turning emerald green when perfectly level.
+ * Artificial Horizon Level (0 deg) turning emerald green when perfectly level.
  */
 class HorizonLevelView(context: Context) : View(context) {
     private var rollDeg = 0f
@@ -189,7 +318,7 @@ class HorizonLevelView(context: Context) : View(context) {
         canvas.restore()
 
         textPaint.color = barPaint.color
-        val label = String.format("%+.1f°", if (isLevel) 0f else rollDeg)
+        val label = String.format("%+.1f\u00B0", if (isLevel) 0f else rollDeg)
         canvas.drawText(label, cx, cy + 36f, textPaint)
     }
 }
