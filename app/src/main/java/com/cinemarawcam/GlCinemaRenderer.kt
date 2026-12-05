@@ -18,6 +18,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.log2
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 class GlCinemaRenderer(
@@ -25,6 +27,7 @@ class GlCinemaRenderer(
     private val displayRotationProvider: () -> Int,
     private val histogramVisibleProvider: () -> Boolean,
     private val onHistogramReady: (IntArray) -> Unit,
+    private val onExposureEvReady: (Float) -> Unit,
     private val onViewportChanged: (Rect) -> Unit
 ) {
     companion object {
@@ -62,6 +65,8 @@ class GlCinemaRenderer(
     private val eglDimTmp = IntArray(1)
     private val isReleased = AtomicBoolean(false)
     private var frameCounter = 0
+    private var smoothedEv = 0f
+    private var evInitialized = false
     private var onFrameEncodedCallback: ((Long) -> Unit)? = null
 
     private val histSampleW = 32
@@ -317,7 +322,7 @@ class GlCinemaRenderer(
         val vp = computeViewportRect(desiredAngle)
         notifyViewportIfChanged(vp)
 
-        // PASS 1: Preview Surface (zero IPC, exact 1:1 orientation & aspect ratio)
+        // PASS 1: Preview Surface
         GLES30.glViewport(0, 0, previewWidth, previewHeight)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
@@ -343,11 +348,11 @@ class GlCinemaRenderer(
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
         }
 
-        // PASS 3: Ultra-lightweight 32x18 offscreen FBO histogram (never stalls main swapchain)
+        // PASS 3: Ultra-lightweight 32x18 offscreen FBO metering (Histogram + EV Exposure Meter)
         frameCounter++
-        val histPeriod = if (recordingNow) 24 else 12
-        if (frameCounter % histPeriod == 0 && histogramVisibleProvider()) {
-            sampleHistogramFbo(state, previewTexMat)
+        val meterPeriod = if (recordingNow) 18 else 8
+        if (frameCounter % meterPeriod == 0) {
+            sampleMeteringFbo(state, previewTexMat)
         }
     }
 
@@ -374,7 +379,7 @@ class GlCinemaRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
-    private fun sampleHistogramFbo(state: CameraState, texMatrix: FloatArray) {
+    private fun sampleMeteringFbo(state: CameraState, texMatrix: FloatArray) {
         if (histFbo == 0) return
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
         GLES30.glViewport(0, 0, histSampleW, histSampleH)
@@ -383,18 +388,54 @@ class GlCinemaRenderer(
         GLES30.glReadPixels(0, 0, histSampleW, histSampleH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histBuffer)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        val bins = IntArray(64)
-        val total = histSampleW * histSampleH
-        for (i in 0 until total) {
-            val base = i * 4
-            val r = histBuffer.get(base).toInt() and 0xFF
-            val g = histBuffer.get(base + 1).toInt() and 0xFF
-            val b = histBuffer.get(base + 2).toInt() and 0xFF
-            val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-            val idx = (luma * 63f).toInt().coerceIn(0, 63)
-            bins[idx]++
+        val needHist = histogramVisibleProvider()
+        val bins = if (needHist) IntArray(64) else null
+        var weightedLumaSum = 0f
+        var totalWeight = 0f
+
+        for (y in 0 until histSampleH) {
+            val cy = (y >= histSampleH / 4 && y < (histSampleH * 3) / 4)
+            for (x in 0 until histSampleW) {
+                val base = (y * histSampleW + x) * 4
+                val r = histBuffer.get(base).toInt() and 0xFF
+                val g = histBuffer.get(base + 1).toInt() and 0xFF
+                val b = histBuffer.get(base + 2).toInt() and 0xFF
+                val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+                if (bins != null) {
+                    val idx = (luma * 63f).toInt().coerceIn(0, 63)
+                    bins[idx]++
+                }
+                val cx = (x >= histSampleW / 4 && x < (histSampleW * 3) / 4)
+                val w = if (cx && cy) 2.2f else 1.0f
+                weightedLumaSum += luma * w
+                totalWeight += w
+            }
         }
-        onHistogramReady(bins)
+
+        if (bins != null) {
+            onHistogramReady(bins)
+        }
+
+        val avgLuma = (weightedLumaSum / totalWeight.coerceAtLeast(1f)).coerceIn(0.001f, 0.999f)
+        val rawEv = when (state.colorProfile) {
+            ColorProfile.S_LOG3 -> (avgLuma - 0.410f) / 0.0787f
+            ColorProfile.LOGC3 -> (avgLuma - 0.391f) / 0.0744f
+            ColorProfile.C_LOG2 -> (avgLuma - 0.398f) / 0.0727f
+            ColorProfile.MOTO_LOG -> (avgLuma - 0.410f) / 0.0768f
+            ColorProfile.APPLE_LOG_2 -> (avgLuma - 0.488f) / 0.0855f
+            ColorProfile.REC_709 -> {
+                val lin = avgLuma.pow(2.2f).coerceAtLeast(0.002f)
+                log2(lin / 0.18f)
+            }
+        }.coerceIn(-2.5f, 2.5f)
+
+        smoothedEv = if (!evInitialized) {
+            evInitialized = true
+            rawEv
+        } else {
+            smoothedEv * 0.65f + rawEv * 0.35f
+        }
+        onExposureEvReady(smoothedEv)
     }
 
     private fun setupEglIfNeeded() {
