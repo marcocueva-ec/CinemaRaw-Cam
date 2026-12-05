@@ -13,6 +13,7 @@ import android.media.MediaMuxer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
@@ -38,6 +39,9 @@ class CinemaRecorder(
     private var pfd: ParcelFileDescriptor? = null
     private var outputUri: Uri? = null
 
+    private var videoDrainThread: Thread? = null
+    private var audioLoopThread: Thread? = null
+
     private val isRecording = AtomicBoolean(false)
     private val isMonitorAudioRunning = AtomicBoolean(false)
     private val muxerLock = Any()
@@ -45,6 +49,12 @@ class CinemaRecorder(
     private var videoTrackIndex = -1
     private var audioTrackIndex = -1
     private var muxerStarted = false
+
+    private var firstVideoPtsUs = -1L
+    private var lastVideoPtsUs = -1L
+    private var firstAudioPtsUs = -1L
+    private var lastAudioPtsUs = -1L
+    private var videoSamplesWritten = 0
 
     @Volatile var audioMuted: Boolean = false
     @Volatile var audioGainDb: Int = 0
@@ -122,6 +132,11 @@ class CinemaRecorder(
         videoTrackIndex = -1
         audioTrackIndex = -1
         muxerStarted = false
+        firstVideoPtsUs = -1L
+        lastVideoPtsUs = -1L
+        firstAudioPtsUs = -1L
+        lastAudioPtsUs = -1L
+        videoSamplesWritten = 0
 
         var actual10Bit = state.prefer10Bit
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
@@ -168,11 +183,11 @@ class CinemaRecorder(
             return null
         }
 
-        thread(name = "VideoEncoderDrain") {
+        videoDrainThread = thread(name = "VideoEncoderDrain") {
             drainVideoEncoder(vCodec)
         }
 
-        thread(name = "AudioEncoderLoop") {
+        audioLoopThread = thread(name = "AudioEncoderLoop") {
             recordAndEncodeAudio(aCodec, sampleRate, channels)
         }
 
@@ -194,12 +209,23 @@ class CinemaRecorder(
 
     fun stopRecording(): Uri? {
         if (!isRecording.compareAndSet(true, false)) return null
-        try { videoCodec?.signalEndOfInputStream() } catch (_: Exception) {}
-        Thread.sleep(160)
 
+        // Signal video EOS first so VideoEncoderDrain flushes remaining frames cleanly
+        try { videoCodec?.signalEndOfInputStream() } catch (_: Exception) {}
+
+        // Wait for both encoder threads to flush EOS and stop writing before closing muxer
+        try { videoDrainThread?.join(1500) } catch (_: Exception) {}
+        try { audioLoopThread?.join(1500) } catch (_: Exception) {}
+        videoDrainThread = null
+        audioLoopThread = null
+
+        var muxerStoppedCleanly = false
         synchronized(muxerLock) {
             try {
-                if (muxerStarted) muxer?.stop()
+                if (muxerStarted && videoSamplesWritten > 0) {
+                    muxer?.stop()
+                    muxerStoppedCleanly = true
+                }
             } catch (_: Exception) {}
             try { muxer?.release() } catch (_: Exception) {}
             muxer = null
@@ -222,14 +248,24 @@ class CinemaRecorder(
         pfd = null
 
         val savedUri = outputUri
-        if (savedUri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                context.contentResolver.update(savedUri, values, null, null)
-            } catch (_: Exception) {}
-        }
         outputUri = null
-        return savedUri
+
+        if (savedUri != null) {
+            if (muxerStoppedCleanly) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    try {
+                        val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                        context.contentResolver.update(savedUri, values, null, null)
+                    } catch (_: Exception) {}
+                }
+                return savedUri
+            } else {
+                // Remove incomplete/empty file so no corrupt clip remains in Gallery
+                try { context.contentResolver.delete(savedUri, null, null) } catch (_: Exception) {}
+                return null
+            }
+        }
+        return null
     }
 
     private fun createMediaMuxer(fileName: String): MediaMuxer? {
@@ -264,12 +300,24 @@ class CinemaRecorder(
 
     private fun drainVideoEncoder(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
-        while (isRecording.get() || !muxerStarted) {
+        val writeInfo = MediaCodec.BufferInfo()
+        var stopRequestedAtMs = 0L
+        var gotKeyFrame = false
+        var skippedNonKeyFrames = 0
+
+        while (true) {
+            val recording = isRecording.get()
+            if (!recording) {
+                if (stopRequestedAtMs == 0L) stopRequestedAtMs = System.currentTimeMillis()
+                if (System.currentTimeMillis() - stopRequestedAtMs > 1200L) break
+            }
+
             val outIdx = try {
                 codec.dequeueOutputBuffer(info, 10_000)
             } catch (_: Exception) {
                 break
             }
+
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 synchronized(muxerLock) {
                     val m = muxer ?: return
@@ -279,22 +327,49 @@ class CinemaRecorder(
                     }
                 }
             } else if (outIdx >= 0) {
-                val encodedData = codec.getOutputBuffer(outIdx)
-                if (encodedData != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                val encodedData = try { codec.getOutputBuffer(outIdx) } catch (_: Exception) { null }
+
+                if (encodedData != null && info.size > 0 && !isConfig) {
                     synchronized(muxerLock) {
                         if (muxerStarted && videoTrackIndex >= 0) {
-                            encodedData.position(info.offset)
-                            encodedData.limit(info.offset + info.size)
-                            try {
-                                muxer?.writeSampleData(videoTrackIndex, encodedData, info)
-                            } catch (_: Exception) {}
+                            if (!gotKeyFrame) {
+                                if (isKey || skippedNonKeyFrames >= 15) {
+                                    gotKeyFrame = true
+                                } else {
+                                    skippedNonKeyFrames++
+                                }
+                            }
+                            if (gotKeyFrame) {
+                                if (firstVideoPtsUs < 0L) {
+                                    firstVideoPtsUs = info.presentationTimeUs
+                                }
+                                var relPtsUs = (info.presentationTimeUs - firstVideoPtsUs).coerceAtLeast(0L)
+                                if (lastVideoPtsUs >= 0L && relPtsUs <= lastVideoPtsUs) {
+                                    relPtsUs = lastVideoPtsUs + (expectedFrameIntervalNs / 1000L).coerceAtLeast(1000L)
+                                }
+                                lastVideoPtsUs = relPtsUs
+
+                                val cleanFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                writeInfo.set(info.offset, info.size, relPtsUs, cleanFlags)
+                                encodedData.position(info.offset)
+                                encodedData.limit(info.offset + info.size)
+                                try {
+                                    muxer?.writeSampleData(videoTrackIndex, encodedData, writeInfo)
+                                    videoSamplesWritten++
+                                } catch (_: Exception) {}
+                            }
                         }
                     }
                 }
                 try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Exception) {}
-                if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
-            } else if (!isRecording.get()) {
-                break
+                if (isEos) break
+            } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                if (!recording && stopRequestedAtMs > 0L && System.currentTimeMillis() - stopRequestedAtMs > 400L) {
+                    break
+                }
             }
         }
     }
@@ -304,23 +379,19 @@ class CinemaRecorder(
         val channelCfg = AudioFormat.CHANNEL_IN_STEREO
         val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelCfg, AudioFormat.ENCODING_PCM_16BIT)
             .coerceAtLeast(4096)
-        val rec = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.CAMCORDER,
-                sampleRate,
-                channelCfg,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
+
+        val rec = createAudioRecord(sampleRate, channelCfg, minBuf * 2) ?: return
+        preferredDevice?.let { rec.preferredDevice = it }
+        audioRecord = rec
+        try {
+            rec.startRecording()
         } catch (_: Exception) {
             return
         }
-        preferredDevice?.let { rec.preferredDevice = it }
-        audioRecord = rec
-        rec.startRecording()
 
         val pcmShorts = ShortArray(minBuf / 2)
         val info = MediaCodec.BufferInfo()
+        val writeInfo = MediaCodec.BufferInfo()
         var totalSamples = 0L
 
         while (isRecording.get()) {
@@ -349,38 +420,89 @@ class CinemaRecorder(
                         }
                         val ptsUs = (totalSamples * 1_000_000L) / sampleRate
                         totalSamples += (shortsToWrite / channels)
-                        codec.queueInputBuffer(inIdx, 0, bytesToWrite, ptsUs, 0)
+                        try {
+                            codec.queueInputBuffer(inIdx, 0, bytesToWrite, ptsUs, 0)
+                        } catch (_: Exception) {}
                     }
                 }
             }
+            drainAudioOutput(codec, info, writeInfo, timeoutUs = 0)
+        }
 
-            while (true) {
-                val outIdx = try { codec.dequeueOutputBuffer(info, 0) } catch (_: Exception) { -1 }
-                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    synchronized(muxerLock) {
-                        val m = muxer ?: return@synchronized
-                        if (audioTrackIndex == -1) {
-                            audioTrackIndex = m.addTrack(codec.outputFormat)
-                            tryStartMuxerLocked(m)
-                        }
+        // Stop mic capture and flush final AAC frames cleanly with EOS
+        try { rec.stop() } catch (_: Exception) {}
+        val eosInIdx = try { codec.dequeueInputBuffer(50_000) } catch (_: Exception) { -1 }
+        if (eosInIdx >= 0) {
+            val eosPtsUs = (totalSamples * 1_000_000L) / sampleRate
+            try {
+                codec.queueInputBuffer(eosInIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+            } catch (_: Exception) {}
+        }
+        val flushStart = System.currentTimeMillis()
+        while (System.currentTimeMillis() - flushStart < 350L) {
+            val gotEos = drainAudioOutput(codec, info, writeInfo, timeoutUs = 10_000)
+            if (gotEos) break
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(sampleRate: Int, channelCfg: Int, bufSize: Int): AudioRecord? {
+        val sources = intArrayOf(MediaRecorder.AudioSource.CAMCORDER, MediaRecorder.AudioSource.MIC)
+        for (src in sources) {
+            try {
+                val r = AudioRecord(src, sampleRate, channelCfg, AudioFormat.ENCODING_PCM_16BIT, bufSize)
+                if (r.state == AudioRecord.STATE_INITIALIZED) return r
+                r.release()
+            } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    private fun drainAudioOutput(
+        codec: MediaCodec,
+        info: MediaCodec.BufferInfo,
+        writeInfo: MediaCodec.BufferInfo,
+        timeoutUs: Long
+    ): Boolean {
+        while (true) {
+            val outIdx = try { codec.dequeueOutputBuffer(info, timeoutUs) } catch (_: Exception) { return true }
+            if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                synchronized(muxerLock) {
+                    val m = muxer ?: return@synchronized
+                    if (audioTrackIndex == -1) {
+                        audioTrackIndex = m.addTrack(codec.outputFormat)
+                        tryStartMuxerLocked(m)
                     }
-                } else if (outIdx >= 0) {
-                    val outBuf = codec.getOutputBuffer(outIdx)
-                    if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        synchronized(muxerLock) {
-                            if (muxerStarted && audioTrackIndex >= 0) {
-                                outBuf.position(info.offset)
-                                outBuf.limit(info.offset + info.size)
-                                try {
-                                    muxer?.writeSampleData(audioTrackIndex, outBuf, info)
-                                } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                    try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Exception) {}
-                } else {
-                    break
                 }
+            } else if (outIdx >= 0) {
+                val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                val outBuf = try { codec.getOutputBuffer(outIdx) } catch (_: Exception) { null }
+                if (outBuf != null && info.size > 0 && !isConfig) {
+                    synchronized(muxerLock) {
+                        if (muxerStarted && audioTrackIndex >= 0) {
+                            if (firstAudioPtsUs < 0L) {
+                                firstAudioPtsUs = info.presentationTimeUs
+                            }
+                            var relPtsUs = (info.presentationTimeUs - firstAudioPtsUs).coerceAtLeast(0L)
+                            if (lastAudioPtsUs >= 0L && relPtsUs <= lastAudioPtsUs) {
+                                relPtsUs = lastAudioPtsUs + 21_333L
+                            }
+                            lastAudioPtsUs = relPtsUs
+
+                            writeInfo.set(info.offset, info.size, relPtsUs, 0)
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            try {
+                                muxer?.writeSampleData(audioTrackIndex, outBuf, writeInfo)
+                            } catch (_: Exception) {}
+                        }
+                    }
+                }
+                try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Exception) {}
+                if (isEos) return true
+            } else {
+                return false
             }
         }
     }
@@ -389,6 +511,13 @@ class CinemaRecorder(
         if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
             m.start()
             muxerStarted = true
+            // Request an immediate IDR keyframe so the MP4 opens cleanly at frame 0
+            try {
+                val params = Bundle().apply {
+                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                }
+                videoCodec?.setParameters(params)
+            } catch (_: Exception) {}
         }
     }
 

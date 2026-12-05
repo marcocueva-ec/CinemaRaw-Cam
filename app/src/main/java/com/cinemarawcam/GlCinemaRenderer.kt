@@ -17,6 +17,8 @@ import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.log2
 import kotlin.math.pow
@@ -58,6 +60,9 @@ class GlCinemaRenderer(
     private var encoderWidth = 1920
     private var encoderHeight = 1080
     private var lastNotifiedViewport = Rect()
+
+    private var encoderBaseTimestampNs = -1L
+    private var lastEncoderTimestampNs = -1L
 
     private val stMatrix = FloatArray(16)
     private val rotMatrix = FloatArray(16)
@@ -209,6 +214,8 @@ class GlCinemaRenderer(
             detachEncoderSurfaceInternal()
             encoderWidth = width
             encoderHeight = height
+            encoderBaseTimestampNs = -1L
+            lastEncoderTimestampNs = -1L
             onFrameEncodedCallback = onFrameSent
             if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglConfig != null) {
                 val attrs = intArrayOf(EGL14.EGL_NONE)
@@ -225,16 +232,30 @@ class GlCinemaRenderer(
     }
 
     fun detachEncoderSurface() {
-        glHandler.post {
+        if (isReleased.get()) return
+        if (Thread.currentThread() == glThread) {
             detachEncoderSurfaceInternal()
+            return
+        }
+        val latch = CountDownLatch(1)
+        val posted = glHandler.post {
+            detachEncoderSurfaceInternal()
+            latch.countDown()
+        }
+        if (posted) {
+            try { latch.await(500, TimeUnit.MILLISECONDS) } catch (_: Exception) {}
         }
     }
 
     private fun detachEncoderSurfaceInternal() {
         onFrameEncodedCallback = null
+        encoderBaseTimestampNs = -1L
+        lastEncoderTimestampNs = -1L
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
             if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
                 EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            } else {
+                EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             }
             EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
             encoderEglSurface = EGL14.EGL_NO_SURFACE
@@ -332,17 +353,26 @@ class GlCinemaRenderer(
         drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
-        // PASS 2: Video Encoder Surface (pure Log / Rec.709, upright landscape, zero overlays)
+        // PASS 2: Video Encoder Surface (rebased to 0ns so MP4 duration starts cleanly at 00:00)
         val recordingNow = encoderEglSurface != EGL14.EGL_NO_SURFACE
         if (recordingNow) {
             val encDisplayDeg = if (displayDeg == 270) 270 else 90
             val encDesiredAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
             val encTexMat = buildFinalTexMatrix(encDesiredAngle)
 
+            if (encoderBaseTimestampNs < 0L) {
+                encoderBaseTimestampNs = timestampNs
+            }
+            var relTsNs = (timestampNs - encoderBaseTimestampNs).coerceAtLeast(0L)
+            if (lastEncoderTimestampNs >= 0L && relTsNs <= lastEncoderTimestampNs) {
+                relTsNs = lastEncoderTimestampNs + 1_000_000L
+            }
+            lastEncoderTimestampNs = relTsNs
+
             EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
             GLES30.glViewport(0, 0, encoderWidth, encoderHeight)
             drawQuad(state, isPreview = 0, encoderWidth, encoderHeight, encTexMat)
-            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, timestampNs)
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, relTsNs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             onFrameEncodedCallback?.invoke(timestampNs)
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
