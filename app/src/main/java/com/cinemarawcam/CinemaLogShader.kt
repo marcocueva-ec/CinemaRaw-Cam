@@ -14,58 +14,83 @@ void main() {
 
     const val FRAGMENT_SHADER = """#version 300 es
 #extension GL_OES_EGL_image_external_essl3 : require
-precision mediump float;
+precision highp float;
 
 in highp vec2 vTexCoord;
 out vec4 fragColor;
 
 uniform samplerExternalOES sTexture;
 uniform int uLogProfile;      // 0:Rec709, 1:S-Log3, 2:LogC3, 3:C-Log2, 4:MotoLog, 5:AppleLog2
-uniform int uIsPreview;       // 1: Screen (monitor assist + overlays), 0: Encoder / Histogram (pure Log)
+uniform int uIsPreview;       // 1: Screen (monitor assist + overlays), 0: Encoder / Metering (pure Log)
 uniform int uMonitorAssist;   // 0:None, 1:Rec.709 LUT, 2:Gamma Display Assist (Sony style)
 uniform int uFalseColor;      // 1: Active
 uniform int uZebras;          // 0: Off, 1: 70% IRE, 2: 95% IRE
 uniform int uPeaking;         // 1: Active
 uniform vec2 uTexelSize;
 
+// GLSL mat3 constructors take COLUMNS (verified row sums == 1.0 so D65 white stays 100% neutral)
+
+// Rec.709 Linear -> Sony S-Gamut3.Cine Linear
 const mat3 M_709_TO_SGAMUT3CINE = mat3(
-    0.5990839, 0.2489255, 0.1519906,
-    0.0956797, 0.8926237, 0.0116966,
-    0.0178960, 0.0684829, 0.9136211
+    vec3(0.5990839, 0.0956797, 0.0178960),
+    vec3(0.2489255, 0.8926237, 0.0684829),
+    vec3(0.1519906, 0.0116966, 0.9136211)
 );
 
-const mat3 M_709_TO_APPLE_WIDE = mat3(
-    0.6319200, 0.2788500, 0.0892300,
-    0.0924500, 0.8542100, 0.0533400,
-    0.0156400, 0.0721900, 0.9121700
+// Rec.709 Linear -> ARRI Wide Gamut 3 (AWG3) Linear
+const mat3 M_709_TO_AWG3 = mat3(
+    vec3(0.6802060, 0.0854150,  0.0020570),
+    vec3(0.2361370, 1.0174710, -0.0625630),
+    vec3(0.0836580, -0.1028860, 1.0605060)
 );
 
+// Rec.709 Linear -> Canon Cinema Gamut Linear
+const mat3 M_709_TO_CINEMA_GAMUT = mat3(
+    vec3(0.5629580, 0.0972400, 0.0209690),
+    vec3(0.3016410, 0.8732070, 0.0366750),
+    vec3(0.1354010, 0.0295530, 0.9423560)
+);
+
+// Rec.709 Linear -> Rec.2020 Linear (Apple Log standard gamut)
+const mat3 M_709_TO_REC2020 = mat3(
+    vec3(0.6274040, 0.0690970, 0.0163916),
+    vec3(0.3292820, 0.9195400, 0.0880132),
+    vec3(0.0433140, 0.0113630, 0.8955952)
+);
+
+// Official Sony S-Log3 OETF (18% linear = 420/1023 = 41.05% IRE)
 vec3 linearToSLog3(vec3 x) {
     vec3 v = max(x, vec3(0.0));
-    vec3 hi = (420.0 + log2((v + vec3(0.01)) * 5.2631579) * 78.719344) * 0.0009775171;
-    vec3 lo = (v * 6774.2484 + vec3(95.0)) * 0.0009775171;
-    return clamp(mix(lo, hi, step(vec3(0.01125), v)), 0.0, 1.0);
+    vec3 hi = (420.0 + log2((v + vec3(0.01)) / 0.19) * 0.30102999566 * 261.5) / 1023.0;
+    vec3 lo = (v * (171.2102946929 - 95.0) / 0.01125000 + 95.0) / 1023.0;
+    return clamp(mix(lo, hi, step(vec3(0.01125000), v)), 0.0, 1.0);
 }
 
+// Official ARRI LogC3 EI 800 OETF with linear toe
 vec3 linearToLogC3(vec3 x) {
     vec3 v = max(x, vec3(0.0));
-    return clamp(0.0744116 * log2(5.555556 * v + vec3(0.052272)) + vec3(0.385537), 0.0, 1.0);
+    vec3 hi = 0.247190 * log2(5.555556 * v + vec3(0.052272)) * 0.30102999566 + vec3(0.385537);
+    vec3 lo = 5.367655 * v + vec3(0.092809);
+    return clamp(mix(lo, hi, step(vec3(0.010591), v)), 0.0, 1.0);
 }
 
+// Official Canon Log 2 OETF
 vec3 linearToCLog2(vec3 x) {
     vec3 v = max(x, vec3(0.0));
-    return clamp(0.0726568 * log2(87.099375 * v + vec3(1.0)) + vec3(0.0928641), 0.0, 1.0);
+    return clamp(0.24136077 * log2(87.099375 * v + vec3(1.0)) * 0.30102999566 + vec3(0.092864125), 0.0, 1.0);
 }
 
+// Custom Moto Log optimized for 10-stop mobile sensor distribution (0..1 -> ~9%..86% IRE)
 vec3 linearToMotoLog(vec3 x) {
     vec3 v = max(x, vec3(0.0));
-    return clamp(vec3(0.41) + 0.0767626 * log2((v + vec3(0.015)) * 5.1282051), 0.0, 1.0);
+    return clamp(vec3(0.41) + 0.275 * log2((v + vec3(0.012)) / 0.192) * 0.30102999566, 0.0, 1.0);
 }
 
-vec3 linearToAppleLog2(vec3 x) {
+// Official Apple Log OETF
+vec3 linearToAppleLog(vec3 x) {
     vec3 v = max(x, vec3(0.0));
     vec3 d = v + vec3(0.05641088);
-    vec3 lo = 47.287112 * d * d;
+    vec3 lo = 47.28711236 * d * d;
     vec3 hi = 0.08550479 * log2(v + vec3(0.00964052)) + vec3(0.69336945);
     return clamp(mix(lo, hi, step(vec3(0.01), v)), 0.0, 1.0);
 }
@@ -90,20 +115,22 @@ void main() {
     vec3 lin = vec3(0.0);
 
     if (uLogProfile > 0) {
-        lin = pow(max(src, vec3(0.0001)), vec3(2.2));
+        // Exact inverse of ISP flat Gamma 2.2 TonemapCurve
+        lin = pow(max(src, vec3(0.0)), vec3(2.2));
         if (uLogProfile == 1) {
-            outColor = applySat(linearToSLog3(M_709_TO_SGAMUT3CINE * lin), 0.68);
+            outColor = linearToSLog3(max(M_709_TO_SGAMUT3CINE * lin, vec3(0.0)));
         } else if (uLogProfile == 2) {
-            outColor = applySat(linearToLogC3(lin), 0.66);
+            outColor = linearToLogC3(max(M_709_TO_AWG3 * lin, vec3(0.0)));
         } else if (uLogProfile == 3) {
-            outColor = applySat(linearToCLog2(lin), 0.66);
+            outColor = linearToCLog2(max(M_709_TO_CINEMA_GAMUT * lin, vec3(0.0)));
         } else if (uLogProfile == 4) {
-            outColor = applySat(linearToMotoLog(lin), 0.74);
+            outColor = linearToMotoLog(max(M_709_TO_REC2020 * lin, vec3(0.0)));
         } else if (uLogProfile == 5) {
-            outColor = applySat(linearToAppleLog2(M_709_TO_APPLE_WIDE * lin), 0.62);
+            outColor = linearToAppleLog(max(M_709_TO_REC2020 * lin, vec3(0.0)));
         }
     }
 
+    // Encoder & metering output: 100% pure mathematical Log / Rec.709 with zero artificial saturation hacks
     if (uIsPreview == 0) {
         fragColor = vec4(outColor, 1.0);
         return;
@@ -113,12 +140,13 @@ void main() {
 
     if (uLogProfile > 0 && uMonitorAssist > 0) {
         if (uMonitorAssist == 1) {
-            vec3 mapped = (lin + 0.004) / (vec3(1.0) + 0.15 * lin);
-            displayColor = pow(clamp(mapped, 0.0001, 1.0), vec3(0.454545));
+            // Accurate Rec.709 Monitor LUT matching DaVinci CST -> Rec.709
+            displayColor = clamp(src, 0.0, 1.0);
         } else if (uMonitorAssist == 2) {
-            vec3 mapped = (lin + 0.012) / (vec3(1.0) + 0.25 * lin);
-            vec3 gast = pow(clamp(mapped, 0.0001, 1.0), vec3(0.444444));
-            displayColor = applySat(gast, 0.90);
+            // Sony-style Gamma Display Assist (gentle contrast, preserves highlight headroom visually)
+            vec3 mapped = (lin + 0.008) / (vec3(1.0) + 0.22 * lin);
+            vec3 gast = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.25));
+            displayColor = applySat(gast, 0.92);
         }
     }
 

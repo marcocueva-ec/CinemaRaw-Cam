@@ -15,6 +15,7 @@ import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
 import android.hardware.camera2.params.SessionConfiguration
+import android.hardware.camera2.params.TonemapCurve
 import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
@@ -24,6 +25,8 @@ import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 class Camera2Controller(
     context: Context,
@@ -43,6 +46,7 @@ class Camera2Controller(
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var activeCharacteristics: CameraCharacteristics? = null
+    private var flatGamma22Curve: TonemapCurve? = null
     private var tapFocusRegions: Array<MeteringRectangle>? = null
     private var isTapFocused: Boolean = false
 
@@ -63,6 +67,20 @@ class Camera2Controller(
         ) {
             processAutoTelemetry(result)
         }
+    }
+
+    private fun buildFlatGamma22Curve(chars: CameraCharacteristics?): TonemapCurve? {
+        val modes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: return null
+        if (!modes.contains(CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)) return null
+        val maxPts = (chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 64).coerceIn(16, 64)
+        val pts = FloatArray(maxPts * 2)
+        for (i in 0 until maxPts) {
+            val x = i.toFloat() / (maxPts - 1).toFloat()
+            val y = if (x <= 0f) 0f else x.toDouble().pow(1.0 / 2.2).toFloat().coerceIn(0f, 1f)
+            pts[i * 2] = x
+            pts[i * 2 + 1] = y
+        }
+        return TonemapCurve(pts, pts, pts)
     }
 
     private fun processAutoTelemetry(result: TotalCaptureResult) {
@@ -214,6 +232,7 @@ class Camera2Controller(
         try {
             val chars = cameraManager.getCameraCharacteristics(lens.cameraId)
             activeCharacteristics = chars
+            flatGamma22Curve = buildFlatGamma22Curve(chars)
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val chosenSize = chooseBestSize(chars, state.resFormat)
             currentVideoSize = chosenSize
@@ -467,6 +486,15 @@ class Camera2Controller(
             }
         }
 
+        // Bypass ISP S-curve contrast in Log profiles so OpenGL receives clean Gamma 2.2 linearizable light
+        val curve = flatGamma22Curve
+        if (s.colorProfile != ColorProfile.REC_709 && curve != null) {
+            builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
+            builder.set(CaptureRequest.TONEMAP_CURVE, curve)
+        } else {
+            builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+        }
+
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
         builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
@@ -477,7 +505,15 @@ class Camera2Controller(
 
         if (s.autoExposure) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+            val compRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            val compStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            if (compRange != null && compStep != null && compStep.toFloat() > 0f) {
+                val hwSteps = (s.autoEvBias / compStep.toFloat()).roundToInt()
+                    .coerceIn(compRange.lower, compRange.upper)
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, hwSteps)
+            } else {
+                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+            }
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)

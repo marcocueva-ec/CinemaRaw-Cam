@@ -13,8 +13,8 @@ enum class ColorProfile(
 ) {
     S_LOG3(1, "S-LOG3", "S-Gamut3.Cine", "SL3"),
     MOTO_LOG(4, "MOTO LOG", "LYTIA Max Latitude", "MLG"),
-    APPLE_LOG_2(5, "Apple Log 2", "Apple Wide Gamut", "AL2"),
-    LOGC3(2, "ARRI LogC3", "EI 800 Wide Gamut", "LC3"),
+    APPLE_LOG_2(5, "Apple Log 2", "Rec.2020 Apple Log", "AL2"),
+    LOGC3(2, "ARRI LogC3", "AWG3 EI 800", "LC3"),
     C_LOG2(3, "Canon Log 2", "Cinema Gamut", "CL2"),
     REC_709(0, "REC.709", "Est\u00E1ndar Directo", "709")
 }
@@ -76,6 +76,7 @@ data class CameraState(
     var horizonLevel: Boolean = false,
     var autoExposure: Boolean = false,
     var autoWb: Boolean = false,
+    var autoEvBias: Float = 0.0f,
     var iso: Int = 400,
     var lock180: Boolean = true,
     var shutterDenom: Int = 48,

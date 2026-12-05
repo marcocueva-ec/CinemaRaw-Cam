@@ -44,6 +44,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
 
@@ -52,6 +53,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val state = CameraState()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val shutterSteps = listOf(24, 30, 48, 50, 60, 100, 120, 240, 500, 1000)
+    private val autoEvSteps = listOf(-2.0f, -1.7f, -1.3f, -1.0f, -0.7f, -0.3f, 0.0f, 0.3f, 0.7f, 1.0f, 1.3f, 1.7f, 2.0f)
     private val soundFx = CinemaSoundFx()
 
     private lateinit var surfaceView: SurfaceView
@@ -75,14 +77,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastViewportRect = Rect()
     private var isStartingRecording = false
     private var isRecording = false
+    private var isHudLocked = false
+    private var lastUnlockTapMs = 0L
     private var recStartMs = 0L
     private var clipCounter = 1
     private var activeSliderKey: String? = null
     private var audioOptions: List<AudioInputOption> = emptyList()
     private var activeAudioId: String = "int"
 
-    // HUD View references
+    // HUD Container references (for clean HUD hide / touch lock)
     private lateinit var rootLayout: FrameLayout
+    private lateinit var topBar: LinearLayout
+    private lateinit var bottomDock: LinearLayout
+    private lateinit var rightWrap: LinearLayout
+    private lateinit var hudLockShield: View
+    private lateinit var hudLockOverlayBar: LinearLayout
+    private lateinit var txtLockedTimecode: TextView
+    private lateinit var btnHudUnlock: TextView
+
+    // HUD View references
     private lateinit var recBorderView: View
     private lateinit var btnResFps: TextView
     private lateinit var btnBitrate: TextView
@@ -90,7 +103,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnLut709: TextView
     private lateinit var btnGammaAssist: TextView
     private lateinit var btnAuto: TextView
+    private lateinit var btnAutoEv: TextView
     private lateinit var btnOis: TextView
+    private lateinit var btnHudLock: TextView
     private lateinit var txtStorageTemp: TextView
     private lateinit var txtTimecode: TextView
     private lateinit var txtDropFrames: TextView
@@ -144,7 +159,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val mm = (totalSec % 3600L) / 60L
             val ss = totalSec % 60L
             val ff = ((elapsed % 1000L) * state.fps) / 1000L
-            txtTimecode.text = String.format("%02d:%02d:%02d:%02d", hh, mm, ss, ff)
+            val formatted = String.format(Locale.US, "%02d:%02d:%02d:%02d", hh, mm, ss, ff)
+            txtTimecode.text = formatted
+            txtLockedTimecode.text = "\u25CF REC  $formatted"
             mainHandler.postDelayed(this, 40)
         }
     }
@@ -228,7 +245,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         glRenderer = GlCinemaRenderer(
             stateProvider = { state },
             displayRotationProvider = { cachedDisplayRotationDeg },
-            histogramVisibleProvider = { isHistogramVisible },
+            histogramVisibleProvider = { isHistogramVisible && !isHudLocked },
             onHistogramReady = { bins -> histogramView.updateBins(bins) },
             onExposureEvReady = { ev -> exposureMeterView.updateEv(ev) },
             onViewportChanged = { rect ->
@@ -297,6 +314,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isStartingRecording = false
         if (isRecording) {
             stopRecordingSafely()
+        }
+        if (isHudLocked) {
+            setHudLocked(false)
         }
         recorder.stopAudioMonitor()
         try { unregisterReceiver(batteryReceiver) } catch (_: Exception) {}
@@ -376,6 +396,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    // ================= HUD HIDE & ACCIDENTAL TOUCH LOCK =================
+    private fun setHudLocked(locked: Boolean) {
+        isHudLocked = locked
+        lastUnlockTapMs = 0L
+        if (locked) {
+            activeSliderKey = null
+            sliderPanel.visibility = View.GONE
+            toolsDrawer.visibility = View.GONE
+            audioPopover.visibility = View.GONE
+            topBar.visibility = View.GONE
+            bottomDock.visibility = View.GONE
+            rightWrap.visibility = View.GONE
+            txtRecLogBanner.visibility = View.GONE
+            txtOgBadge.visibility = View.GONE
+
+            hudLockShield.visibility = View.VISIBLE
+            hudLockOverlayBar.visibility = View.VISIBLE
+            txtLockedTimecode.visibility = if (isRecording) View.VISIBLE else View.GONE
+            hudLockShield.bringToFront()
+            hudLockOverlayBar.bringToFront()
+            Toast.makeText(this, "HUD bloqueado \u2022 Doble toque en LOCKED para desbloquear", Toast.LENGTH_SHORT).show()
+        } else {
+            hudLockShield.visibility = View.GONE
+            hudLockOverlayBar.visibility = View.GONE
+            topBar.visibility = View.VISIBLE
+            bottomDock.visibility = View.VISIBLE
+            rightWrap.visibility = View.VISIBLE
+            syncTopBarLabels()
+            syncToolsLabels()
+        }
+    }
+
     // ================= RECORDING START / STOP (ZERO BEEP BLEED INTO MP4) =================
     private fun toggleRecording() {
         if (isStartingRecording) return
@@ -415,6 +467,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             recorder.onVideoFrameRendered(tsNs)
         }
         recBorderView.visibility = View.VISIBLE
+        if (isHudLocked) txtLockedTimecode.visibility = View.VISIBLE
         (recInnerDot.background as? GradientDrawable)?.cornerRadius = dp(7).toFloat()
         recInnerDot.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
         mainHandler.post(timecodeTick)
@@ -429,6 +482,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         soundFx.playRecStop()
         clipCounter++
         recBorderView.visibility = View.GONE
+        txtLockedTimecode.visibility = View.GONE
         (recInnerDot.background as? GradientDrawable)?.cornerRadius = dp(24).toFloat()
         recInnerDot.layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
         txtTimecode.text = "00:00:00:00"
@@ -511,6 +565,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun formatEvBias(ev: Float): String {
+        return when {
+            abs(ev) < 0.05f -> "0.0"
+            ev > 0f -> String.format(Locale.US, "+%.1f", ev)
+            else -> String.format(Locale.US, "%.1f", ev)
+        }
+    }
+
     // ================= UI BUILDER =================
     private fun buildUi() {
         rootLayout = FrameLayout(this).apply {
@@ -524,6 +586,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setOnTouchListener { v, ev ->
+                if (isHudLocked) return@setOnTouchListener true
                 if (ev.action == MotionEvent.ACTION_UP) {
                     audioPopover.visibility = View.GONE
                     if (toolsDrawer.visibility == View.VISIBLE) {
@@ -595,19 +658,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.END
-            ).apply { rightMargin = dp(10); topMargin = dp(78) }
+            ).apply { rightMargin = dp(10); topMargin = dp(86) }
         }
         rootLayout.addView(txtOgBadge)
 
-        // 5. TOP BAR (includes AUTO button for instant Auto EXP + ISO + WB)
-        val topBar = LinearLayout(this).apply {
+        // 5. TOP BAR (includes AUTO + AUTO EV BIAS + HUD LOCK)
+        topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
-            ).apply { setMargins(dp(12), dp(8), dp(10), 0) }
+            ).apply { setMargins(dp(10), dp(8), dp(10), 0) }
         }
 
         val topLeft = LinearLayout(this).apply {
@@ -616,22 +679,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
-        btnResFps = makeHudBtn("4K \u00B7 24 \u25BE", false) { showResFpsMenu() }
-        btnBitrate = makeHudBtn("10b \u00B7 100M \u25BE", false) { showBitrateMenu() }
-        btnProfile = makeHudBtn("S-LOG3 \u25BE", true) { showProfileMenu() }
-        btnLut709 = makeHudBtn("709", false) {
+        btnResFps = makeTopHudBtn("4K \u00B7 24 \u25BE", false) { showResFpsMenu() }
+        btnBitrate = makeTopHudBtn("10b \u00B7 100M \u25BE", false) { showBitrateMenu() }
+        btnProfile = makeTopHudBtn("S-LOG3 \u25BE", true) { showProfileMenu() }
+        btnLut709 = makeTopHudBtn("709", false) {
             if (state.colorProfile != ColorProfile.REC_709) {
                 state.monitorAssist = if (state.monitorAssist == MonitorAssist.LUT_709) MonitorAssist.NONE else MonitorAssist.LUT_709
                 syncTopBarLabels()
             }
         }
-        btnGammaAssist = makeHudBtn("G-AST", false) {
+        btnGammaAssist = makeTopHudBtn("G-AST", false) {
             if (state.colorProfile != ColorProfile.REC_709) {
                 state.monitorAssist = if (state.monitorAssist == MonitorAssist.GAMMA_ASSIST) MonitorAssist.NONE else MonitorAssist.GAMMA_ASSIST
                 syncTopBarLabels()
             }
         }
-        btnAuto = makeHudBtn("AUTO", false) {
+        btnAuto = makeTopHudBtn("AUTO", false) {
             val enableAuto = !(state.autoExposure && state.autoWb)
             state.autoExposure = enableAuto
             state.autoWb = enableAuto
@@ -640,16 +703,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 state.wbLocked = false
                 activeSliderKey = null
                 sliderPanel.visibility = View.GONE
+            } else if (activeSliderKey == "AUTO_EV") {
+                activeSliderKey = null
+                sliderPanel.visibility = View.GONE
             }
             cameraController.updateRepeatingRequest(state)
             syncTopBarLabels()
             syncManualBarLabels()
         }
+        btnAutoEv = makeTopHudBtn("EV 0.0", false) {
+            if (state.autoExposure) {
+                openInlineSlider("AUTO_EV")
+            }
+        }.apply { visibility = View.GONE }
 
-        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist, btnAuto).forEach {
+        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist, btnAuto, btnAutoEv).forEach {
             it.isSingleLine = true
             topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = dp(5)
+                rightMargin = dp(4)
             })
         }
 
@@ -670,7 +741,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
         }
 
-        btnOis = makeHudBtn("OIS: OFF", false) {
+        btnOis = makeTopHudBtn("OIS: OFF", false) {
             val modes = StabMode.values()
             state.stabMode = modes[(state.stabMode.ordinal + 1) % modes.size]
             cameraController.updateRepeatingRequest(state)
@@ -680,7 +751,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val telemetryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(9), dp(7), dp(9), dp(7))
+            setPadding(dp(8), dp(7), dp(8), dp(7))
             minimumHeight = dp(40)
             background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 8)
             layoutParams = LinearLayout.LayoutParams(
@@ -690,14 +761,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         txtStorageTemp = TextView(this).apply {
             text = "128GB | 34\u00B0C | "
-            textSize = 10f
+            textSize = 9.5f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#D4D4D8"))
         }
         txtTimecode = TextView(this).apply {
             text = "00:00:00:00"
-            textSize = 11f
+            textSize = 10.5f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
@@ -710,10 +781,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(5), dp(2), dp(5), dp(2))
             background = makeHudDrawable("#2410B981", "#6610B981", 5)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(6)
+                leftMargin = dp(5)
             }
         }
         telemetryPill.addView(txtStorageTemp)
@@ -721,9 +792,36 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         telemetryPill.addView(txtDropFrames)
 
         topRightRow.addView(btnOis, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            rightMargin = dp(5)
+            rightMargin = dp(4)
         })
         topRightRow.addView(telemetryPill)
+
+        // Second right row: HUD LOCK button + Battery badge
+        val topRightSubRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(5) }
+        }
+
+        btnHudLock = TextView(this).apply {
+            text = "LOCK HUD"
+            textSize = 10f
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(32)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setActiveAmber(this, false)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(5) }
+            setOnClickListener { setHudLocked(true) }
+        }
 
         txtBattery = TextView(this).apply {
             text = "BAT 84%"
@@ -731,22 +829,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(32)
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(8), dp(3), dp(8), dp(3))
-            background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 6)
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(4)
-            }
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 7)
         }
+        topRightSubRow.addView(btnHudLock)
+        topRightSubRow.addView(txtBattery)
+
         topRightCol.addView(topRightRow)
-        topRightCol.addView(txtBattery)
+        topRightCol.addView(topRightSubRow)
 
         topBar.addView(topLeft)
         topBar.addView(topRightCol)
         rootLayout.addView(topBar)
 
         // 6. UNIFIED BOTTOM DOCK
-        val bottomDock = LinearLayout(this).apply {
+        bottomDock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -808,6 +908,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         exposureMeterView = ExposureMeterView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(108), dp(52))
+            setOnClickListener {
+                if (state.autoExposure) {
+                    openInlineSlider("AUTO_EV")
+                } else {
+                    Toast.makeText(this@MainActivity, "Activa AUTO para ajustar sesgo EV", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
 
         val manualBar = LinearLayout(this).apply {
@@ -890,7 +997,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnWbLock = makeManualPill("FREE", false) {
             if (state.autoWb) {
-                // Freeze current AWB reading into Manual WB
                 state.autoWb = false
                 state.wbLocked = true
             } else {
@@ -954,7 +1060,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rootLayout.addView(bottomDock)
 
         // 7. RIGHT RAIL
-        val rightWrap = LinearLayout(this).apply {
+        rightWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -1131,7 +1237,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             translationZ = dp(24).toFloat()
             setPadding(dp(14), dp(10), dp(10), dp(10))
             background = makeHudDrawable("#F20A0A0D", "#55FFFFFF", 12)
-            layoutParams = FrameLayout.LayoutParams(dp(360), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(370), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = dp(74)
             }
         }
@@ -1141,7 +1247,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#F59E0B"))
-            minWidth = dp(60)
+            minWidth = dp(66)
         }
         sliderBar = SeekBar(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1165,6 +1271,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             state.kelvin = 2800 + progress * 100
                             sliderVal.text = "${state.kelvin}K"
                         }
+                        "AUTO_EV" -> {
+                            state.autoEvBias = autoEvSteps[progress.coerceIn(0, autoEvSteps.lastIndex)]
+                            sliderVal.text = "${formatEvBias(state.autoEvBias)} EV"
+                        }
                     }
                     cameraController.updateRepeatingRequest(state)
                     syncTopBarLabels()
@@ -1178,7 +1288,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.WHITE)
-            minWidth = dp(58)
+            minWidth = dp(62)
             gravity = Gravity.END
         }
         val btnCloseSlider = makeHudBtn("\u2715", false) {
@@ -1262,6 +1372,74 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         audioCtrlRow.addView(gainSeek)
         audioPopover.addView(audioCtrlRow)
         rootLayout.addView(audioPopover)
+
+        // 9. TOUCH-LOCK SHIELD & MINIMAL UNLOCK BAR (ABOVE EVERYTHING WHEN HUD IS LOCKED)
+        hudLockShield = View(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.TRANSPARENT)
+            isClickable = true
+            isFocusable = true
+            elevation = dp(30).toFloat()
+            translationZ = dp(30).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setOnTouchListener { _, _ -> true }
+        }
+        rootLayout.addView(hudLockShield)
+
+        hudLockOverlayBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            elevation = dp(34).toFloat()
+            translationZ = dp(34).toFloat()
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply { topMargin = dp(10); rightMargin = dp(12) }
+        }
+
+        txtLockedTimecode = TextView(this).apply {
+            text = "\u25CF REC  00:00:00:00"
+            visibility = View.GONE
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#FCA5A5"))
+            setPadding(dp(11), dp(8), dp(11), dp(8))
+            background = makeHudDrawable("#A87F1D1D", "#99EF4444", 9)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(8) }
+        }
+
+        btnHudUnlock = TextView(this).apply {
+            text = "LOCKED \u00B7 2x"
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(42)
+            setTextColor(Color.parseColor("#FBBF24"))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = makeHudDrawable("#B80A0A0D", "#CCF59E0B", 10)
+            setOnClickListener {
+                val now = System.currentTimeMillis()
+                if (now - lastUnlockTapMs <= 500L) {
+                    setHudLocked(false)
+                } else {
+                    lastUnlockTapMs = now
+                    Toast.makeText(this@MainActivity, "Toca otra vez para desbloquear HUD", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        hudLockOverlayBar.addView(txtLockedTimecode)
+        hudLockOverlayBar.addView(btnHudUnlock)
+        rootLayout.addView(hudLockOverlayBar)
     }
 
     // ================= POPUP MENUS =================
@@ -1331,6 +1509,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (state.colorProfile == ColorProfile.REC_709) {
                 state.monitorAssist = MonitorAssist.NONE
             }
+            // Refresh ISP TonemapCurve (flat Gamma 2.2 for Log vs High Quality for Rec.709)
+            cameraController.updateRepeatingRequest(state)
             syncTopBarLabels()
             true
         }
@@ -1367,6 +1547,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 sliderBar.progress = ((state.kelvin - 2800) / 100).coerceIn(0, 52)
                 sliderVal.text = "${state.kelvin}K"
             }
+            "AUTO_EV" -> {
+                sliderTitle.text = "AUTO EV"
+                sliderBar.max = autoEvSteps.lastIndex
+                val nearestIdx = autoEvSteps.indices.minByOrNull { abs(autoEvSteps[it] - state.autoEvBias) } ?: 6
+                sliderBar.progress = nearestIdx
+                sliderVal.text = "${formatEvBias(state.autoEvBias)} EV"
+            }
         }
         sliderPanel.visibility = View.VISIBLE
         sliderPanel.bringToFront()
@@ -1385,7 +1572,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun syncTopBarLabels() {
         btnResFps.text = "${state.resFormat.shortLabel} \u00B7 ${state.fps} \u25BE"
-        txtOgBadge.visibility = if (state.resFormat == ResFormat.OPEN_GATE) View.VISIBLE else View.GONE
+        txtOgBadge.visibility = if (!isHudLocked && state.resFormat == ResFormat.OPEN_GATE) View.VISIBLE else View.GONE
         val bTag = if (state.prefer10Bit) "10b" else "8b"
         btnBitrate.text = "$bTag \u00B7 ${state.bitrateMbps}M \u25BE"
         btnProfile.text = "${state.colorProfile.label} \u25BE"
@@ -1398,7 +1585,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnAuto.text = if (state.autoExposure && state.autoWb) "AUTO" else if (anyAuto) "AUTO*" else "AUTO"
         setActiveEmerald(btnAuto, anyAuto)
 
-        if (isLog && state.monitorAssist != MonitorAssist.NONE) {
+        btnAutoEv.visibility = if (state.autoExposure) View.VISIBLE else View.GONE
+        btnAutoEv.text = "EV ${formatEvBias(state.autoEvBias)}"
+        setActiveAmber(btnAutoEv, abs(state.autoEvBias) >= 0.05f)
+
+        if (!isHudLocked && isLog && state.monitorAssist != MonitorAssist.NONE) {
             val mon = if (state.monitorAssist == MonitorAssist.LUT_709) "LUT REC.709" else "GAMMA ASSIST (NO LUT)"
             txtRecLogBanner.text = "REC: ${state.colorProfile.label} \u2022 MONITOR: $mon"
             txtRecLogBanner.visibility = View.VISIBLE
@@ -1433,7 +1624,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun syncLensLabels() {
         val lens = cameraController.activeLens()
         btnLens.text = "LENS\n${lens.tag}"
-        txtIris.text = "IRIS\n" + String.format("f/%.2f", lens.aperture)
+        txtIris.text = "IRIS\n" + String.format(Locale.US, "f/%.2f", lens.aperture)
     }
 
     private fun syncManualBarLabels() {
@@ -1498,6 +1689,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setColor(Color.parseColor(fillHex))
             setStroke(dp(1), Color.parseColor(strokeHex))
             cornerRadius = dp(radiusDp).toFloat()
+        }
+    }
+
+    private fun makeTopHudBtn(label: String, activeAmber: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(40)
+            setPadding(dp(9), dp(8), dp(9), dp(8))
+            setActiveAmber(this, activeAmber)
+            setOnClickListener { onClick() }
         }
     }
 
