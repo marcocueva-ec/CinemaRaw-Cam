@@ -17,6 +17,7 @@ import android.hardware.SensorManager
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.os.BatteryManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -24,6 +25,7 @@ import android.os.Looper
 import android.os.StatFs
 import android.view.Gravity
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
@@ -80,6 +82,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnProfile: TextView
     private lateinit var btnLut709: TextView
     private lateinit var btnGammaAssist: TextView
+    private lateinit var btnTools: TextView
     private lateinit var btnOis: TextView
     private lateinit var txtStorageTemp: TextView
     private lateinit var txtTimecode: TextView
@@ -88,7 +91,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var txtRecLogBanner: TextView
     private lateinit var txtOgBadge: TextView
 
-    private lateinit var toolsEdgeBtn: TextView
     private lateinit var toolsDrawer: LinearLayout
     private lateinit var histEdgeBtn: TextView
     private lateinit var histDrawer: LinearLayout
@@ -164,6 +166,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun getDisplayRotationDegrees(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_90
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
+        }
+        return when (rot) {
+            Surface.ROTATION_0 -> 0
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 90
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -179,6 +197,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         glRenderer = GlCinemaRenderer(
             stateProvider = { state },
+            displayRotationProvider = { getDisplayRotationDegrees() },
             onHistogramReady = { bins -> histogramView.updateBins(bins) },
             onViewportChanged = { rect ->
                 lastViewportRect = Rect(rect)
@@ -281,8 +300,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun openActiveCamera() {
         if (!isGlReady) return
-        cameraController.openCamera(state) { chosenSize, onSurfaceReady ->
-            glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height) { readySurf ->
+        cameraController.openCamera(state) { chosenSize, sensorOrient, onSurfaceReady ->
+            glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
                 onSurfaceReady(readySurf)
             }
         }
@@ -505,12 +524,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.START
-            ).apply { leftMargin = dp(18); topMargin = dp(44) }
+                Gravity.TOP or Gravity.END
+            ).apply { rightMargin = dp(10); topMargin = dp(62) }
         }
         rootLayout.addView(txtOgBadge)
 
-        // 5. TOP BAR (Fixed WRAP_CONTENT layout so OIS + Telemetry never clip)
+        // 5. TOP BAR (TOOLS moved right next to G-AST, away from selfie punch-hole)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
@@ -518,7 +537,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
-            ).apply { setMargins(dp(14), dp(8), dp(10), 0) }
+            ).apply { setMargins(dp(16), dp(8), dp(10), 0) }
         }
 
         val topLeft = LinearLayout(this).apply {
@@ -542,11 +561,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 syncTopBarLabels()
             }
         }
+        btnTools = makeHudBtn("TOOLS \u25BE", false) {
+            toolsDrawer.visibility = if (toolsDrawer.visibility == View.VISIBLE) View.GONE else View.VISIBLE
+            syncToolsLabels()
+        }
 
-        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist).forEach {
+        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist, btnTools).forEach {
             it.isSingleLine = true
             topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                rightMargin = dp(5)
+                rightMargin = dp(4)
             })
         }
 
@@ -577,7 +600,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val telemetryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setPadding(dp(7), dp(4), dp(7), dp(4))
             background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 7)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -586,14 +609,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         txtStorageTemp = TextView(this).apply {
             text = "128GB | 34\u00B0C | "
-            textSize = 9.5f
+            textSize = 9f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTextColor(Color.parseColor("#D4D4D8"))
         }
         txtTimecode = TextView(this).apply {
             text = "00:00:00:00"
-            textSize = 10f
+            textSize = 9.5f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
@@ -606,10 +629,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(5), dp(2), dp(5), dp(2))
             background = makeHudDrawable("#2410B981", "#6610B981", 5)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(6)
+                leftMargin = dp(5)
             }
         }
         telemetryPill.addView(txtStorageTemp)
@@ -617,7 +640,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         telemetryPill.addView(txtDropFrames)
 
         topRightRow.addView(btnOis, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-            rightMargin = dp(5)
+            rightMargin = dp(4)
         })
         topRightRow.addView(telemetryPill)
 
@@ -641,40 +664,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         topBar.addView(topRightCol)
         rootLayout.addView(topBar)
 
-        // 6. COLLAPSIBLE MONITORING TOOLS DRAWER
-        toolsEdgeBtn = TextView(this).apply {
-            text = "TOOLS"
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#F59E0B"))
-            setPadding(dp(8), dp(9), dp(8), dp(9))
-            background = makeHudDrawable("#CC0A0A0D", "#33FFFFFF", 8)
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            )
-            setOnClickListener {
-                toolsEdgeBtn.visibility = View.GONE
-                toolsDrawer.visibility = View.VISIBLE
-            }
-        }
-        rootLayout.addView(toolsEdgeBtn)
-
+        // 6. COLLAPSIBLE MONITORING TOOLS BAR (OPENS HORIZONTALLY BELOW TOP BAR)
         toolsDrawer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            setPadding(dp(5), dp(5), dp(4), dp(5))
-            background = makeHudDrawable("#CC0A0A0D", "#28FFFFFF", 10)
+            setPadding(dp(6), dp(5), dp(6), dp(5))
+            background = makeHudDrawable("#DC0A0A0D", "#33FFFFFF", 10)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.START or Gravity.CENTER_VERTICAL
-            ).apply { leftMargin = dp(10) }
+                Gravity.TOP or Gravity.START
+            ).apply { leftMargin = dp(16); topMargin = dp(42) }
         }
-        val toolsCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         btnFc = makeToolBtn("FC") {
             state.falseColor = !state.falseColor
             syncToolsLabels()
@@ -698,21 +700,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             horizonView.visibility = if (state.horizonLevel) View.VISIBLE else View.GONE
             syncToolsLabels()
         }
-        listOf(btnFc, btnZeb, btnPeak, btnGrid, btnLvl).forEach { toolsCol.addView(it) }
-
-        val btnCollapseTools = TextView(this).apply {
-            text = "\u2039"
-            textSize = 14f
-            setTextColor(Color.parseColor("#A1A1AA"))
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(24), dp(4), dp(24))
-            setOnClickListener {
-                toolsDrawer.visibility = View.GONE
-                toolsEdgeBtn.visibility = View.VISIBLE
-            }
-        }
-        toolsDrawer.addView(toolsCol)
-        toolsDrawer.addView(btnCollapseTools)
+        listOf(btnFc, btnZeb, btnPeak, btnGrid, btnLvl).forEach { toolsDrawer.addView(it) }
         rootLayout.addView(toolsDrawer)
 
         // 7. COLLAPSIBLE FUJIFILM-STYLE TRANSLUCENT HISTOGRAM (BOTTOM-LEFT)
@@ -728,7 +716,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START
-            ).apply { bottomMargin = dp(10) }
+            ).apply { leftMargin = dp(16); bottomMargin = dp(10) }
             setOnClickListener {
                 histEdgeBtn.visibility = View.GONE
                 histDrawer.visibility = View.VISIBLE
@@ -743,7 +731,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START
-            ).apply { leftMargin = dp(14); bottomMargin = dp(10) }
+            ).apply { leftMargin = dp(16); bottomMargin = dp(10) }
         }
         histogramView = FujiHistogramView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(122), dp(50))
@@ -840,8 +828,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnLens = makeManualCell("LENS", "1x", true) {
             if (isRecording || !isGlReady) return@makeManualCell
-            cameraController.switchLens(state) { chosenSize, onSurfaceReady ->
-                glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height) { readySurf ->
+            cameraController.switchLens(state) { chosenSize, sensorOrient, onSurfaceReady ->
+                glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
                     onSurfaceReady(readySurf)
                 }
             }
@@ -859,7 +847,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnWb = makeManualCell("WB", "5600K", false) {
             if (!state.wbLocked) openInlineSlider("WB")
         }
-        btnWbLock = makeHudBtn("AWB", false) {
+        btnWbLock = makeHudBtn("FREE", false) {
             state.wbLocked = !state.wbLocked
             if (state.wbLocked && activeSliderKey == "WB") {
                 activeSliderKey = null
@@ -1234,6 +1222,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnGrid.text = state.gridMode.label
         setActiveAmber(btnGrid, state.gridMode != GridMode.OFF)
         setActiveEmerald(btnLvl, state.horizonLevel)
+
+        val anyToolActive = state.falseColor || state.zebraMode > 0 || state.focusPeaking ||
+            state.gridMode != GridMode.OFF || state.horizonLevel
+        val drawerOpen = toolsDrawer.visibility == View.VISIBLE
+        btnTools.text = if (drawerOpen) "TOOLS \u25B4" else "TOOLS \u25BE"
+        setActiveAmber(btnTools, drawerOpen || anyToolActive)
     }
 
     private fun syncLensLabels() {
@@ -1301,11 +1295,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun makeHudBtn(label: String, activeAmber: Boolean, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
-            textSize = 9.5f
+            textSize = 9f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            setPadding(dp(7), dp(5), dp(7), dp(5))
             setActiveAmber(this, activeAmber)
             setOnClickListener { onClick() }
         }
@@ -1313,9 +1307,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun makeToolBtn(label: String, onClick: () -> Unit): TextView {
         return makeHudBtn(label, false, onClick).apply {
-            minWidth = dp(48)
-            layoutParams = LinearLayout.LayoutParams(dp(50), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(4)
+            isSingleLine = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(4)
             }
         }
     }

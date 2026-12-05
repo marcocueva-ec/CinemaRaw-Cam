@@ -21,7 +21,6 @@ import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 class Camera2Controller(context: Context) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -37,8 +36,9 @@ class Camera2Controller(context: Context) {
     private var captureSession: CameraCaptureSession? = null
     private var previewBuilder: CaptureRequest.Builder? = null
     private var activeCharacteristics: CameraCharacteristics? = null
-    private var activeCropRect: Rect? = null
     var currentVideoSize: Size = Size(3840, 2160)
+        private set
+    var sensorOrientation: Int = 90
         private set
 
     private fun discoverBackLenses(): List<LensInfo> {
@@ -72,7 +72,7 @@ class Camera2Controller(context: Context) {
 
     fun switchLens(
         state: CameraState,
-        prepareSurface: (Size, (Surface) -> Unit) -> Unit
+        prepareSurface: (Size, Int, (Surface) -> Unit) -> Unit
     ): LensInfo {
         if (availableLenses.size > 1) {
             activeLensIndex = (activeLensIndex + 1) % availableLenses.size
@@ -84,19 +84,18 @@ class Camera2Controller(context: Context) {
     @SuppressLint("MissingPermission")
     fun openCamera(
         state: CameraState,
-        prepareSurface: (Size, (Surface) -> Unit) -> Unit
+        prepareSurface: (Size, Int, (Surface) -> Unit) -> Unit
     ) {
         closeCamera()
         val lens = activeLens()
         try {
             val chars = cameraManager.getCameraCharacteristics(lens.cameraId)
             activeCharacteristics = chars
+            sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
             val chosenSize = chooseBestSize(chars, state.resFormat)
             currentVideoSize = chosenSize
-            activeCropRect = computeAspectCropRect(chars, chosenSize)
 
-            // Guarantee SurfaceTexture buffer size matches chosenSize BEFORE opening Camera2 session
-            prepareSurface(chosenSize) { readySurface ->
+            prepareSurface(chosenSize, sensorOrientation) { readySurface ->
                 bgHandler.post {
                     try {
                         cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
@@ -119,28 +118,6 @@ class Camera2Controller(context: Context) {
                 }
             }
         } catch (_: Exception) {}
-    }
-
-    private fun computeAspectCropRect(chars: CameraCharacteristics, targetSize: Size): Rect? {
-        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return null
-        val sensorW = active.width().coerceAtLeast(2)
-        val sensorH = active.height().coerceAtLeast(2)
-        val sensorAspect = sensorW.toFloat() / sensorH.toFloat()
-        val targetAspect = targetSize.width.toFloat() / targetSize.height.toFloat()
-
-        return if (targetAspect > sensorAspect) {
-            val cropW = sensorW and 0x7FFFFFFE
-            val cropH = ((cropW / targetAspect).roundToInt() and 0x7FFFFFFE).coerceIn(2, sensorH)
-            val left = active.left + (sensorW - cropW) / 2
-            val top = active.top + (sensorH - cropH) / 2
-            Rect(left, top, left + cropW, top + cropH)
-        } else {
-            val cropH = sensorH and 0x7FFFFFFE
-            val cropW = ((cropH * targetAspect).roundToInt() and 0x7FFFFFFE).coerceIn(2, sensorW)
-            val left = active.left + (sensorW - cropW) / 2
-            val top = active.top + (sensorH - cropH) / 2
-            Rect(left, top, left + cropW, top + cropH)
-        }
     }
 
     fun chooseBestSize(chars: CameraCharacteristics, format: ResFormat): Size {
@@ -223,18 +200,16 @@ class Camera2Controller(context: Context) {
         val session = captureSession ?: return
         val builder = previewBuilder ?: return
         val chars = activeCharacteristics ?: return
-        val cropRect = activeCropRect
-            ?: chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-            ?: return
+        val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
 
-        val cx = cropRect.left + (normX.coerceIn(0f, 1f) * cropRect.width()).toInt()
-        val cy = cropRect.top + (normY.coerceIn(0f, 1f) * cropRect.height()).toInt()
-        val half = (cropRect.width() * 0.08f).toInt().coerceAtLeast(80)
+        val cx = sensorRect.left + (normX.coerceIn(0f, 1f) * sensorRect.width()).toInt()
+        val cy = sensorRect.top + (normY.coerceIn(0f, 1f) * sensorRect.height()).toInt()
+        val half = (sensorRect.width() * 0.08f).toInt().coerceAtLeast(80)
         val focusRect = Rect(
-            (cx - half).coerceAtLeast(cropRect.left),
-            (cy - half).coerceAtLeast(cropRect.top),
-            (cx + half).coerceAtMost(cropRect.right),
-            (cy + half).coerceAtMost(cropRect.bottom)
+            (cx - half).coerceAtLeast(sensorRect.left),
+            (cy - half).coerceAtLeast(sensorRect.top),
+            (cx + half).coerceAtMost(sensorRect.right),
+            (cy + half).coerceAtMost(sensorRect.bottom)
         )
         val region = MeteringRectangle(focusRect, MeteringRectangle.METERING_WEIGHT_MAX - 1)
         try {
@@ -260,17 +235,10 @@ class Camera2Controller(context: Context) {
     private fun applySettingsToBuilder(builder: CaptureRequest.Builder, s: CameraState) {
         val chars = activeCharacteristics
 
-        // Lock exact sensor crop aspect ratio to prevent 4:3 -> 16:9 squeeze on Qualcomm/Motorola HAL
-        activeCropRect?.let {
-            builder.set(CaptureRequest.SCALER_CROP_REGION, it)
-        }
-
-        // Disable artificial phone sharpening & plastic noise reduction
         builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
         builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
 
-        // Manual ISO & Shutter + 180-degree shutter lock
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
         builder.set(CaptureRequest.CONTROL_AE_LOCK, s.aeAfLocked)
@@ -288,13 +256,11 @@ class Camera2Controller(context: Context) {
         builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
 
-        // Manual Kelvin White Balance (RggbChannelVector)
         builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
         builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked)
         builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
         builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin))
 
-        // Focus (Continuous Video AF vs Manual Focus Slider)
         if (s.autoFocus) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         } else {
@@ -304,7 +270,6 @@ class Camera2Controller(context: Context) {
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
         }
 
-        // OIS / EIS Stabilization
         builder.set(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
             if (s.stabMode.ois) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON

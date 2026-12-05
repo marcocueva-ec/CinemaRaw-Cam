@@ -10,6 +10,7 @@ import android.opengl.EGLExt
 import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES30
+import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.Surface
@@ -21,6 +22,7 @@ import kotlin.math.roundToInt
 
 class GlCinemaRenderer(
     private val stateProvider: () -> CameraState,
+    private val displayRotationProvider: () -> Int,
     private val onHistogramReady: (IntArray) -> Unit,
     private val onViewportChanged: (Rect) -> Unit
 ) {
@@ -46,10 +48,14 @@ class GlCinemaRenderer(
     private var previewHeight = 720
     private var sensorWidth = 1920
     private var sensorHeight = 1080
+    private var sensorOrientation = 90
     private var encoderWidth = 1920
     private var encoderHeight = 1080
+    private var lastNotifiedViewport = Rect()
 
     private val stMatrix = FloatArray(16)
+    private val rotMatrix = FloatArray(16)
+    private val finalTexMatrix = FloatArray(16)
     private val eglDimTmp = IntArray(1)
     private val isReleased = AtomicBoolean(false)
     private var frameCounter = 0
@@ -112,7 +118,7 @@ class GlCinemaRenderer(
                 }
             }
 
-            onViewportChanged(computeViewportRect())
+            notifyViewportIfChanged(computeViewportRect(currentDesiredAngle()))
             onReady()
         }
     }
@@ -127,21 +133,22 @@ class GlCinemaRenderer(
                 previewWidth = width.coerceAtLeast(1)
                 previewHeight = height.coerceAtLeast(1)
             }
-            onViewportChanged(computeViewportRect())
+            notifyViewportIfChanged(computeViewportRect(currentDesiredAngle()))
         }
     }
 
-    fun configureCameraSurface(width: Int, height: Int, onSurfaceReady: (Surface) -> Unit) {
+    fun configureCameraSurface(width: Int, height: Int, sensorOrient: Int, onSurfaceReady: (Surface) -> Unit) {
         glHandler.post {
             if (isReleased.get()) return@post
             sensorWidth = width.coerceAtLeast(1)
             sensorHeight = height.coerceAtLeast(1)
+            sensorOrientation = sensorOrient
             val st = surfaceTexture ?: return@post
             st.setDefaultBufferSize(sensorWidth, sensorHeight)
             try { cameraInputSurface?.release() } catch (_: Exception) {}
             val freshSurface = Surface(st)
             cameraInputSurface = freshSurface
-            onViewportChanged(computeViewportRect())
+            notifyViewportIfChanged(computeViewportRect(currentDesiredAngle()))
             onSurfaceReady(freshSurface)
         }
     }
@@ -193,8 +200,53 @@ class GlCinemaRenderer(
         }
     }
 
-    private fun computeViewportRect(): Rect {
-        val sensorAspect = sensorWidth.toFloat() / sensorHeight.toFloat()
+    private fun currentDesiredAngle(): Int {
+        val displayDeg = displayRotationProvider()
+        return ((sensorOrientation - displayDeg) % 360 + 360) % 360
+    }
+
+    private fun detectStRotationDeg(m: FloatArray): Int {
+        val det = m[0] * m[5] - m[4] * m[1]
+        return if (det < 0f) {
+            when {
+                m[0] > 0.5f && m[5] < -0.5f -> 0
+                m[1] < -0.5f && m[4] < -0.5f -> 90
+                m[0] < -0.5f && m[5] > 0.5f -> 180
+                m[1] > 0.5f && m[4] > 0.5f -> 270
+                else -> 0
+            }
+        } else {
+            when {
+                m[0] > 0.5f && m[5] > 0.5f -> 0
+                m[1] > 0.5f && m[4] < -0.5f -> 90
+                m[0] < -0.5f && m[5] < -0.5f -> 180
+                m[1] < -0.5f && m[4] > 0.5f -> 270
+                else -> 0
+            }
+        }
+    }
+
+    private fun buildFinalTexMatrix(desiredAngle: Int): FloatArray {
+        val stAngle = detectStRotationDeg(stMatrix)
+        val deltaDeg = ((desiredAngle - stAngle) % 360 + 360) % 360
+        if (deltaDeg == 0) {
+            System.arraycopy(stMatrix, 0, finalTexMatrix, 0, 16)
+            return finalTexMatrix
+        }
+        Matrix.setIdentityM(rotMatrix, 0)
+        Matrix.translateM(rotMatrix, 0, 0.5f, 0.5f, 0f)
+        Matrix.rotateM(rotMatrix, 0, deltaDeg.toFloat(), 0f, 0f, 1f)
+        Matrix.translateM(rotMatrix, 0, -0.5f, -0.5f, 0f)
+        Matrix.multiplyMM(finalTexMatrix, 0, stMatrix, 0, rotMatrix, 0)
+        return finalTexMatrix
+    }
+
+    private fun computeViewportRect(desiredAngle: Int): Rect {
+        val swapDims = (desiredAngle == 90 || desiredAngle == 270)
+        val effW = if (swapDims) sensorHeight else sensorWidth
+        val effH = if (swapDims) sensorWidth else sensorHeight
+        val sensorAspect = effW.toFloat() / effH.toFloat()
+
         var drawH = previewHeight
         var drawW = (drawH * sensorAspect).roundToInt()
         if (drawW > previewWidth) {
@@ -206,19 +258,24 @@ class GlCinemaRenderer(
         return Rect(left, top, left + drawW, top + drawH)
     }
 
+    private fun notifyViewportIfChanged(vp: Rect) {
+        if (vp != lastNotifiedViewport) {
+            lastNotifiedViewport = Rect(vp)
+            onViewportChanged(vp)
+        }
+    }
+
     private fun renderFrame() {
         if (isReleased.get() || previewEglSurface == EGL14.EGL_NO_SURFACE) return
         val st = surfaceTexture ?: return
 
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
 
-        // Always sync with real EGL window buffer dimensions to prevent aspect stretch
         val realW = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_WIDTH)
         val realH = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_HEIGHT)
         if (realW > 0 && realH > 0 && (realW != previewWidth || realH != previewHeight)) {
             previewWidth = realW
             previewHeight = realH
-            onViewportChanged(computeViewportRect())
         }
 
         st.updateTexImage()
@@ -226,15 +283,20 @@ class GlCinemaRenderer(
         val timestampNs = st.timestamp
         val state = stateProvider()
 
-        // PASS 1: Preview Surface (exact 1:1 aspect ratio, black pillarboxes, monitor assist + overlays)
-        val vp = computeViewportRect()
+        val displayDeg = displayRotationProvider()
+        val desiredAngle = ((sensorOrientation - displayDeg) % 360 + 360) % 360
+        val previewTexMat = buildFinalTexMatrix(desiredAngle)
+        val vp = computeViewportRect(desiredAngle)
+        notifyViewportIfChanged(vp)
+
+        // PASS 1: Preview Surface (exact 1:1 orientation & aspect ratio, black pillarboxes)
         GLES30.glViewport(0, 0, previewWidth, previewHeight)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
         val glBottom = previewHeight - vp.bottom
         GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
-        drawQuad(state, isPreview = 1, vp.width(), vp.height())
+        drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
 
         frameCounter++
         if (frameCounter % 4 == 0 && vp.width() >= histSampleW && vp.height() >= histSampleH) {
@@ -243,11 +305,15 @@ class GlCinemaRenderer(
 
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
-        // PASS 2: Video Encoder Surface (pure Log / Rec.709, zero LUT or overlays)
+        // PASS 2: Video Encoder Surface (pure Log / Rec.709, upright landscape, zero overlays)
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
+            val encDisplayDeg = if (displayDeg == 270) 270 else 90
+            val encDesiredAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
+            val encTexMat = buildFinalTexMatrix(encDesiredAngle)
+
             EGL14.eglMakeCurrent(eglDisplay, encoderEglSurface, encoderEglSurface, eglContext)
             GLES30.glViewport(0, 0, encoderWidth, encoderHeight)
-            drawQuad(state, isPreview = 0, encoderWidth, encoderHeight)
+            drawQuad(state, isPreview = 0, encoderWidth, encoderHeight, encTexMat)
             EGLExt.eglPresentationTimeANDROID(eglDisplay, encoderEglSurface, timestampNs)
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             onFrameEncodedCallback?.invoke()
@@ -255,12 +321,12 @@ class GlCinemaRenderer(
         }
     }
 
-    private fun drawQuad(state: CameraState, isPreview: Int, w: Int, h: Int) {
+    private fun drawQuad(state: CameraState, isPreview: Int, w: Int, h: Int, texMatrix: FloatArray) {
         GLES30.glUseProgram(program)
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
         GLES30.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
 
-        GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
+        GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
         GLES30.glUniform1i(uLogProfileLoc, state.colorProfile.shaderIndex)
         GLES30.glUniform1i(uIsPreviewLoc, isPreview)
         GLES30.glUniform1i(uMonitorAssistLoc, state.monitorAssist.shaderIndex)
