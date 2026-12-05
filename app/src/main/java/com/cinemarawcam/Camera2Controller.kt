@@ -25,7 +25,10 @@ import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
 
-class Camera2Controller(context: Context) {
+class Camera2Controller(
+    context: Context,
+    private val onAutoTelemetry: (iso: Int?, shutterDenom: Int?, kelvin: Int?) -> Unit = { _, _, _ -> }
+) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val bgThread = HandlerThread("Camera2Bg").apply { start() }
     private val bgHandler = Handler(bgThread.looper)
@@ -43,10 +46,58 @@ class Camera2Controller(context: Context) {
     private var tapFocusRegions: Array<MeteringRectangle>? = null
     private var isTapFocused: Boolean = false
 
+    @Volatile private var readAutoExposure: Boolean = false
+    @Volatile private var readAutoWb: Boolean = false
+    private var lastTelemetryReportMs: Long = 0L
+
     var currentVideoSize: Size = Size(3840, 2160)
         private set
     var sensorOrientation: Int = 90
         private set
+
+    private val repeatingCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(
+            session: CameraCaptureSession,
+            request: CaptureRequest,
+            result: TotalCaptureResult
+        ) {
+            processAutoTelemetry(result)
+        }
+    }
+
+    private fun processAutoTelemetry(result: TotalCaptureResult) {
+        val wantAe = readAutoExposure
+        val wantAwb = readAutoWb
+        if (!wantAe && !wantAwb) return
+
+        val now = System.currentTimeMillis()
+        if (now - lastTelemetryReportMs < 220L) return
+        lastTelemetryReportMs = now
+
+        var measuredIso: Int? = null
+        var measuredShutter: Int? = null
+        var measuredKelvin: Int? = null
+
+        if (wantAe) {
+            result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { rawIso ->
+                measuredIso = rawIso.coerceIn(50, 6400)
+            }
+            result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { expNs ->
+                if (expNs > 0L) {
+                    measuredShutter = (1_000_000_000L / expNs).toInt().coerceIn(24, 2000)
+                }
+            }
+        }
+        if (wantAwb) {
+            result.get(CaptureResult.COLOR_CORRECTION_GAINS)?.let { gains ->
+                measuredKelvin = rggbToKelvin(gains)
+            }
+        }
+
+        if (measuredIso != null || measuredShutter != null || measuredKelvin != null) {
+            onAutoTelemetry(measuredIso, measuredShutter, measuredKelvin)
+        }
+    }
 
     private fun discoverBackLenses(): List<LensInfo> {
         val candidates = mutableListOf<LensInfo>()
@@ -68,7 +119,6 @@ class Camera2Controller(context: Context) {
         val sortedDesc = candidates.sortedByDescending { it.focalMm }
         val main = sortedDesc.first().copy(tag = "1x", sensorName = "LYTIA 700C", zoomRatio = 1.0f)
 
-        // Strategy 1: Logical multi-camera zoom ratio (< 0.85x) - primary path on Motorola Edge 50 Fusion
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             try {
                 val mainChars = cameraManager.getCameraCharacteristics(main.cameraId)
@@ -88,7 +138,6 @@ class Camera2Controller(context: Context) {
             } catch (_: Exception) {}
         }
 
-        // Strategy 2: Separate back camera ID in cameraIdList
         val separateUltra = sortedDesc.lastOrNull {
             it.cameraId != main.cameraId && it.focalMm < main.focalMm * 0.78f
         }?.copy(tag = "0.5x", sensorName = "ULTRAWIDE", zoomRatio = 1.0f)
@@ -96,7 +145,6 @@ class Camera2Controller(context: Context) {
             return listOf(main, separateUltra)
         }
 
-        // Strategy 3: Physical sub-cameras of logical camera
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
                 val mainChars = cameraManager.getCameraCharacteristics(main.cameraId)
@@ -118,7 +166,6 @@ class Camera2Controller(context: Context) {
             } catch (_: Exception) {}
         }
 
-        // Strategy 4: Safe probe of hidden back camera IDs ("2".."5") on Qualcomm HALs
         for (probeId in listOf("2", "3", "4", "5")) {
             if (candidates.any { it.cameraId == probeId }) continue
             try {
@@ -147,7 +194,6 @@ class Camera2Controller(context: Context) {
             tapFocusRegions = null
             val next = activeLens()
             if (next.cameraId == openedCameraId && captureSession != null) {
-                // Seamless optical switch via logical CONTROL_ZOOM_RATIO (zero flicker)
                 updateRepeatingRequest(state)
             } else {
                 openCamera(state, prepareSurface)
@@ -286,7 +332,8 @@ class Camera2Controller(context: Context) {
         }
         applySettingsToBuilder(builder, state)
         try {
-            session.setRepeatingRequest(builder.build(), null, bgHandler)
+            val cb = if (state.autoExposure || state.autoWb) repeatingCaptureCallback else null
+            session.setRepeatingRequest(builder.build(), cb, bgHandler)
         } catch (_: Exception) {}
     }
 
@@ -324,7 +371,6 @@ class Camera2Controller(context: Context) {
             }
         }
 
-        // Map to active 16:9 or 4:3 visible strip inside sensor active array
         val sensorAspect = sensorRect.width().toFloat() / sensorRect.height().coerceAtLeast(1).toFloat()
         val streamAspect = currentVideoSize.width.toFloat() / currentVideoSize.height.coerceAtLeast(1).toFloat()
         val visibleRect = if (streamAspect > sensorAspect) {
@@ -348,24 +394,27 @@ class Camera2Controller(context: Context) {
         )
 
         val maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+        val maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
         val regions = if (maxAfRegions > 0) arrayOf(MeteringRectangle(focusRect, MeteringRectangle.METERING_WEIGHT_MAX - 1)) else null
         tapFocusRegions = regions
         isTapFocused = true
 
         bgHandler.post {
             try {
-                // 1. Cancel previous AF lock
                 applySettingsToBuilder(builder, state)
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                if (regions != null) builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions)
+                if (regions != null) {
+                    builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions)
+                    if (state.autoExposure && maxAeRegions > 0) {
+                        builder.set(CaptureRequest.CONTROL_AE_REGIONS, regions)
+                    }
+                }
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
                 session.capture(builder.build(), null, bgHandler)
 
-                // 2. Start AF convergence on tapped region
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
                 session.capture(builder.build(), null, bgHandler)
 
-                // 3. Hold AF region in repeating request and report lock state
                 var notified = false
                 val startTime = System.currentTimeMillis()
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
@@ -375,6 +424,7 @@ class Camera2Controller(context: Context) {
                         request: CaptureRequest,
                         result: TotalCaptureResult
                     ) {
+                        processAutoTelemetry(result)
                         if (notified) return
                         val afState = result.get(CaptureResult.CONTROL_AF_STATE)
                         val elapsed = System.currentTimeMillis() - startTime
@@ -406,8 +456,9 @@ class Camera2Controller(context: Context) {
 
     private fun applySettingsToBuilder(builder: CaptureRequest.Builder, s: CameraState) {
         val chars = activeCharacteristics
+        readAutoExposure = s.autoExposure
+        readAutoWb = s.autoWb
 
-        // Optical zoom ratio for seamless 1x <-> 0.5x logical multi-camera switching
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val zRange = chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             if (zRange != null) {
@@ -421,32 +472,42 @@ class Camera2Controller(context: Context) {
         builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
 
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
         builder.set(CaptureRequest.CONTROL_AE_LOCK, s.aeAfLocked)
 
-        val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
-        val clampedIso = if (isoRange != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else s.iso
-        builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
+        if (s.autoExposure) {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+            val clampedIso = if (isoRange != null) s.iso.coerceIn(isoRange.lower, isoRange.upper) else s.iso
+            builder.set(CaptureRequest.SENSOR_SENSITIVITY, clampedIso)
 
-        val denom = if (s.lock180) (s.fps * 2) else s.shutterDenom.coerceAtLeast(24)
-        var expNs = 1_000_000_000L / denom.toLong()
-        val expRange = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
-        if (expRange != null) {
-            expNs = expNs.coerceIn(expRange.lower, expRange.upper)
+            val denom = if (s.lock180) (s.fps * 2) else s.shutterDenom.coerceAtLeast(24)
+            var expNs = 1_000_000_000L / denom.toLong()
+            val expRange = chars?.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+            if (expRange != null) {
+                expNs = expNs.coerceIn(expRange.lower, expRange.upper)
+            }
+            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+
+            val maxFrameDur = chars?.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 100_000_000L
+            val targetFrameDur = (1_000_000_000L / s.fps.coerceAtLeast(1).toLong())
+                .coerceIn(expNs, maxFrameDur.coerceAtLeast(expNs))
+            builder.set(CaptureRequest.SENSOR_FRAME_DURATION, targetFrameDur)
         }
-        builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
 
-        // Explicit hardware frame duration prevents sensor pacing drops in manual AE_OFF mode
-        val maxFrameDur = chars?.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION) ?: 100_000_000L
-        val targetFrameDur = (1_000_000_000L / s.fps.coerceAtLeast(1).toLong())
-            .coerceIn(expNs, maxFrameDur.coerceAtLeast(expNs))
-        builder.set(CaptureRequest.SENSOR_FRAME_DURATION, targetFrameDur)
-        builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
-
-        builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-        builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked)
-        builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-        builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin))
+        if (s.autoWb) {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked || s.aeAfLocked)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked)
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin))
+        }
 
         if (s.autoFocus) {
             if (isTapFocused) {
@@ -480,6 +541,15 @@ class Camera2Controller(context: Context) {
         val r = (1.85f + t * 0.55f).coerceIn(1.0f, 3.2f)
         val b = (1.85f - t * 0.55f).coerceIn(1.0f, 3.2f)
         return RggbChannelVector(r, 1.0f, 1.0f, b)
+    }
+
+    private fun rggbToKelvin(gains: RggbChannelVector): Int {
+        val g = ((gains.greenEven + gains.greenOdd) * 0.5f).coerceAtLeast(0.01f)
+        val r = gains.red / g
+        val b = gains.blue / g
+        val normDiff = (r - b) / (r + b).coerceAtLeast(0.1f)
+        val k = (5600f + (normDiff / 0.30f) * 2400f).toInt()
+        return ((k + 50) / 100 * 100).coerceIn(2800, 8000)
     }
 
     fun closeCamera() {

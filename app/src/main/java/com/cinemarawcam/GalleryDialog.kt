@@ -7,8 +7,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ColorMatrix
-import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
@@ -278,7 +276,6 @@ class GalleryDialog(
             )
         }
 
-        var lut709Active = false
         var deleteArmed = false
 
         val topRow = LinearLayout(context).apply {
@@ -308,23 +305,6 @@ class GalleryDialog(
         }
         videoHolder.addView(videoView)
 
-        val lutBtn = makePillButton("709", "#27272A", Color.WHITE) { btn ->
-            lut709Active = !lut709Active
-            (btn.background as? GradientDrawable)?.setColor(
-                Color.parseColor(if (lut709Active) "#D97706" else "#27272A")
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                if (lut709Active) {
-                    val cm = ColorMatrix().apply { setSaturation(1.35f) }
-                    videoView.foreground = GradientDrawable().apply {
-                        colorFilter = ColorMatrixColorFilter(cm)
-                    }
-                } else {
-                    videoView.foreground = null
-                }
-            }
-        }.apply { minimumWidth = dp(64) }
-
         val closePlayerBtn = makePillButton("\u2715", "#27272A", Color.WHITE) {
             videoView.stopPlayback()
             container.visibility = View.GONE
@@ -334,13 +314,11 @@ class GalleryDialog(
         }
 
         topRow.addView(nameTv)
-        topRow.addView(lutBtn)
-        topRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(10), 1) })
         topRow.addView(closePlayerBtn)
         col.addView(topRow)
         col.addView(videoHolder)
 
-        // Bottom Controls Bar with larger touch targets & classic Share icon
+        // Bottom Controls Bar: Play/Pause, SeekBar, Share Icon, Trash Icon
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -399,25 +377,45 @@ class GalleryDialog(
             }
         }
 
-        val deleteBtn = makePillButton("Borrar", "#27272A", Color.parseColor("#F87171")) { btn ->
-            if (!deleteArmed) {
-                deleteArmed = true
-                btn.text = "\u00BFSeguro?"
-                (btn.background as? GradientDrawable)?.setColor(Color.parseColor("#991B1B"))
-            } else {
-                try {
-                    videoView.stopPlayback()
-                    context.contentResolver.delete(clip.uri, null, null)
-                    Toast.makeText(context, "Eliminado: ${clip.name}", Toast.LENGTH_SHORT).show()
-                    container.visibility = View.GONE
-                    onDeleted()
-                } catch (_: Exception) {
-                    Toast.makeText(context, "No se pudo borrar el archivo", Toast.LENGTH_SHORT).show()
+        // Classic Trash Can Icon button (2-tap safety: 1st tap arms red, 2nd tap deletes)
+        val trashIconView = TrashIconView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        }
+        val deleteBtnBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#27272A"))
+            cornerRadius = dp(10).toFloat()
+        }
+        val resetDeleteArmed = Runnable {
+            deleteArmed = false
+            deleteBtnBg.setColor(Color.parseColor("#27272A"))
+            trashIconView.iconColor = Color.parseColor("#F87171")
+        }
+        val deleteBtn = FrameLayout(context).apply {
+            contentDescription = "Borrar"
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(50))
+            background = deleteBtnBg
+            addView(trashIconView)
+            setOnClickListener {
+                if (!deleteArmed) {
+                    deleteArmed = true
+                    deleteBtnBg.setColor(Color.parseColor("#B91C1C"))
+                    trashIconView.iconColor = Color.WHITE
+                    Toast.makeText(context, "Pulsa de nuevo para borrar", Toast.LENGTH_SHORT).show()
+                    mainHandler.removeCallbacks(resetDeleteArmed)
+                    mainHandler.postDelayed(resetDeleteArmed, 3000L)
+                } else {
+                    mainHandler.removeCallbacks(resetDeleteArmed)
+                    try {
+                        videoView.stopPlayback()
+                        context.contentResolver.delete(clip.uri, null, null)
+                        Toast.makeText(context, "Eliminado: ${clip.name}", Toast.LENGTH_SHORT).show()
+                        container.visibility = View.GONE
+                        onDeleted()
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "No se pudo borrar el archivo", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
-        }.apply {
-            minimumHeight = dp(50)
-            minimumWidth = dp(88)
         }
 
         bar.addView(playBtn)
@@ -512,6 +510,64 @@ class GalleryDialog(
             canvas.drawCircle(lx, ly, r, dotPaint)
             canvas.drawCircle(rx, ty, r, dotPaint)
             canvas.drawCircle(rx, by, r, dotPaint)
+        }
+    }
+
+    private class TrashIconView(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        var iconColor: Int = Color.parseColor("#F87171")
+            set(value) {
+                field = value
+                strokePaint.color = value
+                invalidate()
+            }
+
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#F87171")
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f * density
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val bodyPath = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val cx = w * 0.5f
+            val s = minOf(w, h) * 0.38f
+
+            // Top handle
+            val handleW = s * 0.58f
+            val lidY = h * 0.5f - s * 0.55f
+            val handleTop = lidY - s * 0.35f
+            canvas.drawRoundRect(
+                RectF(cx - handleW * 0.5f, handleTop, cx + handleW * 0.5f, lidY),
+                2f * density, 2f * density, strokePaint
+            )
+
+            // Lid line
+            canvas.drawLine(cx - s * 0.92f, lidY, cx + s * 0.92f, lidY, strokePaint)
+
+            // Can trapezoid body
+            val topHalfW = s * 0.72f
+            val botHalfW = s * 0.58f
+            val botY = h * 0.5f + s * 0.92f
+            bodyPath.reset()
+            bodyPath.moveTo(cx - topHalfW, lidY + 1.5f * density)
+            bodyPath.lineTo(cx - botHalfW, botY)
+            bodyPath.lineTo(cx + botHalfW, botY)
+            bodyPath.lineTo(cx + topHalfW, lidY + 1.5f * density)
+            canvas.drawPath(bodyPath, strokePaint)
+
+            // Inner vertical ribs
+            val ribTop = lidY + s * 0.36f
+            val ribBot = botY - s * 0.28f
+            val ribOffset = s * 0.28f
+            canvas.drawLine(cx - ribOffset, ribTop, cx - ribOffset * 0.85f, ribBot, strokePaint)
+            canvas.drawLine(cx, ribTop, cx, ribBot, strokePaint)
+            canvas.drawLine(cx + ribOffset, ribTop, cx + ribOffset * 0.85f, ribBot, strokePaint)
         }
     }
 

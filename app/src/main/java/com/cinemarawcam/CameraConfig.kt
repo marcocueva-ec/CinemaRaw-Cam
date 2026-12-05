@@ -74,6 +74,8 @@ data class CameraState(
     var focusPeaking: Boolean = false,
     var gridMode: GridMode = GridMode.OFF,
     var horizonLevel: Boolean = false,
+    var autoExposure: Boolean = false,
+    var autoWb: Boolean = false,
     var iso: Int = 400,
     var lock180: Boolean = true,
     var shutterDenom: Int = 48,

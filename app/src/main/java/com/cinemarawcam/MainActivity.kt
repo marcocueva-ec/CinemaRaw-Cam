@@ -44,6 +44,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlin.math.abs
 import kotlin.math.atan2
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -88,6 +89,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnProfile: TextView
     private lateinit var btnLut709: TextView
     private lateinit var btnGammaAssist: TextView
+    private lateinit var btnAuto: TextView
     private lateinit var btnOis: TextView
     private lateinit var txtStorageTemp: TextView
     private lateinit var txtTimecode: TextView
@@ -200,7 +202,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             refreshGalleryButton(clips)
         }
 
-        cameraController = Camera2Controller(this)
+        cameraController = Camera2Controller(this) { autoIso, autoShutter, autoKelvin ->
+            runOnUiThread {
+                var changed = false
+                if (state.autoExposure) {
+                    if (autoIso != null && state.iso != autoIso) {
+                        state.iso = autoIso
+                        changed = true
+                    }
+                    if (autoShutter != null && state.shutterDenom != autoShutter) {
+                        state.shutterDenom = autoShutter
+                        changed = true
+                    }
+                }
+                if (state.autoWb && autoKelvin != null && state.kelvin != autoKelvin) {
+                    state.kelvin = autoKelvin
+                    changed = true
+                }
+                if (changed) {
+                    syncManualBarLabels()
+                }
+            }
+        }
 
         glRenderer = GlCinemaRenderer(
             stateProvider = { state },
@@ -358,7 +381,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (isStartingRecording) return
         if (!isRecording) {
             isStartingRecording = true
-            // Play Sony start tone completely BEFORE opening microphone & encoder
             soundFx.playRecStart {
                 runOnUiThread {
                     if (!isStartingRecording || isFinishing || isDestroyed || !isGlReady) {
@@ -404,7 +426,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         mainHandler.removeCallbacks(timecodeTick)
         glRenderer.detachEncoderSurface()
         recorder.stopRecording()
-        // Play Sony stop tone AFTER microphone & MP4 muxer are completely closed
         soundFx.playRecStop()
         clipCounter++
         recBorderView.visibility = View.GONE
@@ -578,7 +599,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         rootLayout.addView(txtOgBadge)
 
-        // 5. TOP BAR
+        // 5. TOP BAR (includes AUTO button for instant Auto EXP + ISO + WB)
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
@@ -610,8 +631,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 syncTopBarLabels()
             }
         }
+        btnAuto = makeHudBtn("AUTO", false) {
+            val enableAuto = !(state.autoExposure && state.autoWb)
+            state.autoExposure = enableAuto
+            state.autoWb = enableAuto
+            if (enableAuto) {
+                state.lock180 = false
+                state.wbLocked = false
+                activeSliderKey = null
+                sliderPanel.visibility = View.GONE
+            }
+            cameraController.updateRepeatingRequest(state)
+            syncTopBarLabels()
+            syncManualBarLabels()
+        }
 
-        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist).forEach {
+        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnGammaAssist, btnAuto).forEach {
             it.isSingleLine = true
             topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 rightMargin = dp(5)
@@ -812,24 +847,61 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             syncLensLabels()
         }
         txtIris = makeManualCell("IRIS", "f/1.88", false) {}
-        btnIso = makeManualCell("ISO", "400", false) { openInlineSlider("ISO") }
-        btnShutter = makeManualCell("SHUTTER", "1/48s", false) { openInlineSlider("SHUTTER") }
+        btnIso = makeManualCell("ISO", "400", false) {
+            if (state.autoExposure) {
+                state.autoExposure = false
+                cameraController.updateRepeatingRequest(state)
+                syncTopBarLabels()
+                syncManualBarLabels()
+            }
+            openInlineSlider("ISO")
+        }
+        btnShutter = makeManualCell("SHUTTER", "1/48s", false) {
+            if (state.autoExposure) {
+                state.autoExposure = false
+                cameraController.updateRepeatingRequest(state)
+                syncTopBarLabels()
+                syncManualBarLabels()
+            }
+            openInlineSlider("SHUTTER")
+        }
         btnLock180 = makeManualPill("180\u00B0", true) {
-            state.lock180 = !state.lock180
-            if (state.lock180) state.shutterDenom = state.fps * 2
+            if (state.autoExposure) {
+                state.autoExposure = false
+                state.lock180 = true
+                state.shutterDenom = state.fps * 2
+            } else {
+                state.lock180 = !state.lock180
+                if (state.lock180) state.shutterDenom = state.fps * 2
+            }
             cameraController.updateRepeatingRequest(state)
+            syncTopBarLabels()
             syncManualBarLabels()
         }
         btnWb = makeManualCell("WB", "5600K", false) {
+            if (state.autoWb) {
+                state.autoWb = false
+                state.wbLocked = false
+                cameraController.updateRepeatingRequest(state)
+                syncTopBarLabels()
+                syncManualBarLabels()
+            }
             if (!state.wbLocked) openInlineSlider("WB")
         }
         btnWbLock = makeManualPill("FREE", false) {
-            state.wbLocked = !state.wbLocked
+            if (state.autoWb) {
+                // Freeze current AWB reading into Manual WB
+                state.autoWb = false
+                state.wbLocked = true
+            } else {
+                state.wbLocked = !state.wbLocked
+            }
             if (state.wbLocked && activeSliderKey == "WB") {
                 activeSliderKey = null
                 sliderPanel.visibility = View.GONE
             }
             cameraController.updateRepeatingRequest(state)
+            syncTopBarLabels()
             syncManualBarLabels()
         }
 
@@ -1078,20 +1150,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (!fromUser) return
                     when (activeSliderKey) {
                         "ISO" -> {
+                            state.autoExposure = false
                             state.iso = 100 + progress * 50
                             sliderVal.text = "${state.iso}"
                         }
                         "SHUTTER" -> {
+                            state.autoExposure = false
                             state.lock180 = false
                             state.shutterDenom = shutterSteps[progress.coerceIn(0, shutterSteps.lastIndex)]
                             sliderVal.text = "1/${state.shutterDenom}s"
                         }
                         "WB" -> {
+                            state.autoWb = false
                             state.kelvin = 2800 + progress * 100
                             sliderVal.text = "${state.kelvin}K"
                         }
                     }
                     cameraController.updateRepeatingRequest(state)
+                    syncTopBarLabels()
                     syncManualBarLabels()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
@@ -1206,7 +1282,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val fmtChanged = state.resFormat != fmt
             state.resFormat = fmt
             state.fps = fps
-            if (state.lock180) state.shutterDenom = fps * 2
+            if (state.lock180 && !state.autoExposure) state.shutterDenom = fps * 2
             if (fmtChanged && isGlReady) {
                 openActiveCamera()
             } else {
@@ -1281,7 +1357,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "SHUTTER" -> {
                 sliderTitle.text = "SHUTTER"
                 sliderBar.max = shutterSteps.lastIndex
-                sliderBar.progress = shutterSteps.indexOf(state.shutterDenom).coerceAtLeast(0)
+                val nearestIdx = shutterSteps.indices.minByOrNull { abs(shutterSteps[it] - state.shutterDenom) } ?: 0
+                sliderBar.progress = nearestIdx
                 sliderVal.text = "1/${state.shutterDenom}s"
             }
             "WB" -> {
@@ -1316,6 +1393,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val isLog = state.colorProfile != ColorProfile.REC_709
         setActiveAmber(btnLut709, isLog && state.monitorAssist == MonitorAssist.LUT_709)
         setActiveAmber(btnGammaAssist, isLog && state.monitorAssist == MonitorAssist.GAMMA_ASSIST)
+
+        val anyAuto = state.autoExposure || state.autoWb
+        btnAuto.text = if (state.autoExposure && state.autoWb) "AUTO" else if (anyAuto) "AUTO*" else "AUTO"
+        setActiveEmerald(btnAuto, anyAuto)
 
         if (isLog && state.monitorAssist != MonitorAssist.NONE) {
             val mon = if (state.monitorAssist == MonitorAssist.LUT_709) "LUT REC.709" else "GAMMA ASSIST (NO LUT)"
@@ -1356,12 +1437,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun syncManualBarLabels() {
-        btnIso.text = "ISO\n${state.iso}"
-        btnShutter.text = "SHUTTER\n1/${state.shutterDenom}s"
-        setActiveAmber(btnLock180, state.lock180)
-        btnWb.text = "WB\n${state.kelvin}K"
-        btnWbLock.text = if (state.wbLocked) "LOCK" else "FREE"
-        setActiveAmber(btnWbLock, state.wbLocked)
+        btnIso.text = if (state.autoExposure) "ISO\nA ${state.iso}" else "ISO\n${state.iso}"
+        btnShutter.text = if (state.autoExposure) "SHUTTER\nA 1/${state.shutterDenom}" else "SHUTTER\n1/${state.shutterDenom}s"
+        setActiveEmerald(btnIso, state.autoExposure)
+        setActiveEmerald(btnShutter, state.autoExposure)
+        setActiveAmber(btnLock180, !state.autoExposure && state.lock180)
+
+        btnWb.text = if (state.autoWb) "WB\nA ${state.kelvin}K" else "WB\n${state.kelvin}K"
+        setActiveEmerald(btnWb, state.autoWb)
+        if (state.autoWb) {
+            btnWbLock.text = "AWB"
+            setActiveEmerald(btnWbLock, true)
+        } else {
+            btnWbLock.text = if (state.wbLocked) "LOCK" else "FREE"
+            setActiveAmber(btnWbLock, state.wbLocked)
+        }
     }
 
     private fun syncRightRailLabels() {
