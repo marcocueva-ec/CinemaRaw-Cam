@@ -15,31 +15,39 @@ class CinemaSoundFx {
     private val executor = Executors.newSingleThreadExecutor()
     private val sampleRate = 44100
 
-    fun playRecStart() {
-        // Ascending crisp double-beep (Sony cinema style)
+    fun playRecStart(onFinished: (() -> Unit)? = null) {
+        // Ascending crisp double-beep + short acoustic decay tail before mic opens
         playToneSequence(
-            listOf(
+            segments = listOf(
                 ToneSegment(2637.0, 52, 0.30),
                 ToneSegment(0.0, 14, 0.0),
                 ToneSegment(3520.0, 70, 0.34)
-            )
+            ),
+            tailDelayMs = 95L,
+            onFinished = onFinished
         )
     }
 
     fun playRecStop() {
-        // Descending crisp double-beep (Sony cinema style)
+        // Descending crisp double-beep played AFTER mic & MP4 are closed
         playToneSequence(
-            listOf(
+            segments = listOf(
                 ToneSegment(3520.0, 52, 0.30),
                 ToneSegment(0.0, 14, 0.0),
                 ToneSegment(2349.0, 74, 0.34)
-            )
+            ),
+            tailDelayMs = 60L,
+            onFinished = null
         )
     }
 
     private data class ToneSegment(val freqHz: Double, val durationMs: Int, val volume: Double)
 
-    private fun playToneSequence(segments: List<ToneSegment>) {
+    private fun playToneSequence(
+        segments: List<ToneSegment>,
+        tailDelayMs: Long,
+        onFinished: (() -> Unit)?
+    ) {
         executor.execute {
             var track: AudioTrack? = null
             try {
@@ -62,7 +70,6 @@ class CinemaSoundFx {
                                 env = 0.5 * (1.0 - cos(PI * rem / fadeSamples))
                             }
                             val angle = 2.0 * PI * seg.freqHz * i / sampleRate
-                            // Pure fundamental with subtle 2nd harmonic for crisp camera piezo feel
                             val wave = sin(angle) * 0.88 + sin(angle * 2.0) * 0.12
                             val sample = (wave * env * seg.volume * Short.MAX_VALUE).toInt()
                                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
@@ -91,11 +98,12 @@ class CinemaSoundFx {
 
                 track.write(pcm, 0, pcm.size)
                 track.play()
-                Thread.sleep(totalMs.toLong() + 70L)
+                Thread.sleep(totalMs.toLong() + tailDelayMs)
             } catch (_: Exception) {
             } finally {
                 try { track?.stop() } catch (_: Exception) {}
                 try { track?.release() } catch (_: Exception) {}
+                onFinished?.invoke()
             }
         }
     }

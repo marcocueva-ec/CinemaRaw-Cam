@@ -5,9 +5,13 @@ import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.media.MediaMetadataRetriever
@@ -30,6 +34,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import java.util.Locale
 import java.util.concurrent.Executors
 
 data class RecordedClip(
@@ -88,7 +93,7 @@ class GalleryDialog(
         ioExecutor.execute {
             val bmp = try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    context.contentResolver.loadThumbnail(uri, Size(240, 240), null)
+                    context.contentResolver.loadThumbnail(uri, Size(360, 360), null)
                 } else {
                     val mmr = MediaMetadataRetriever()
                     mmr.setDataSource(context, uri)
@@ -108,7 +113,7 @@ class GalleryDialog(
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
         val root = FrameLayout(context).apply {
-            setBackgroundColor(Color.parseColor("#E608080A"))
+            setBackgroundColor(Color.parseColor("#EC08080A"))
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
 
@@ -124,17 +129,17 @@ class GalleryDialog(
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, dp(10))
+            setPadding(0, 0, 0, dp(12))
         }
         val titleTv = TextView(context).apply {
-            text = "GALERÍA · CINEMARAW CAM"
+            text = "GALER\u00CDA \u00B7 CINEMARAW CAM"
             setTextColor(Color.WHITE)
-            textSize = 13f
+            textSize = 15f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val closeBtn = makePillButton("CERRAR ✕", "#27272A", Color.WHITE) { dialog.dismiss() }
+        val closeBtn = makePillButton("CERRAR  \u2715", "#27272A", Color.WHITE) { dialog.dismiss() }
         topBar.addView(titleTv)
         topBar.addView(closeBtn)
         mainCol.addView(topBar)
@@ -142,9 +147,11 @@ class GalleryDialog(
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
+        val availW = (context.resources.displayMetrics.widthPixels - dp(36)).coerceAtLeast(dp(420))
+        val cols = (availW / dp(156)).coerceIn(3, 5)
         val grid = GridLayout(context).apply {
-            columnCount = 5
-            useDefaultMargins = true
+            columnCount = cols
+            useDefaultMargins = false
         }
         scroll.addView(grid)
         mainCol.addView(scroll)
@@ -153,7 +160,7 @@ class GalleryDialog(
         // Player Overlay container
         val playerOverlay = FrameLayout(context).apply {
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#F5050507"))
+            setBackgroundColor(Color.parseColor("#F7050507"))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -165,31 +172,33 @@ class GalleryDialog(
             grid.removeAllViews()
             loadClips { clips ->
                 onClipsChanged(clips)
-                titleTv.text = "GALERÍA · CINEMARAW CAM (${clips.size} clips)"
+                titleTv.text = "GALER\u00CDA \u00B7 CINEMARAW CAM (${clips.size} clips)"
                 if (clips.isEmpty()) {
                     val empty = TextView(context).apply {
-                        text = "No hay clips grabados todavía en DCIM/CinemaRawCam."
+                        text = "No hay clips grabados todav\u00EDa en DCIM/CinemaRawCam."
                         setTextColor(Color.parseColor("#A1A1AA"))
                         typeface = Typeface.MONOSPACE
-                        textSize = 12f
+                        textSize = 14f
                         setPadding(dp(12), dp(36), dp(12), dp(12))
                     }
                     grid.addView(empty)
                     return@loadClips
                 }
 
-                val cardSize = dp(116)
+                val marginPx = dp(6)
+                val cardSize = ((availW - cols * (marginPx * 2)) / cols).coerceAtLeast(dp(132))
+
                 for (clip in clips) {
                     val card = FrameLayout(context).apply {
                         layoutParams = GridLayout.LayoutParams().apply {
                             width = cardSize
                             height = cardSize
-                            setMargins(dp(5), dp(5), dp(5), dp(5))
+                            setMargins(marginPx, marginPx, marginPx, marginPx)
                         }
                         background = GradientDrawable().apply {
                             setColor(Color.parseColor("#18181B"))
-                            cornerRadius = dp(10).toFloat()
-                            setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+                            cornerRadius = dp(12).toFloat()
+                            setStroke(dp(1), Color.parseColor("#38FFFFFF"))
                         }
                         clipToOutline = true
                     }
@@ -208,27 +217,32 @@ class GalleryDialog(
 
                     val durLabel = TextView(context).apply {
                         text = formatMs(clip.durationMs)
-                        textSize = 9f
+                        textSize = 11f
                         typeface = Typeface.MONOSPACE
+                        setTypeface(typeface, Typeface.BOLD)
                         setTextColor(Color.WHITE)
-                        setBackgroundColor(Color.parseColor("#B0000000"))
-                        setPadding(dp(4), dp(2), dp(4), dp(2))
+                        setPadding(dp(7), dp(3), dp(7), dp(3))
+                        background = GradientDrawable().apply {
+                            setColor(Color.parseColor("#C8000000"))
+                            cornerRadius = dp(6).toFloat()
+                        }
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             Gravity.TOP or Gravity.END
-                        ).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) }
+                        ).apply { setMargins(dp(6), dp(6), dp(6), dp(6)) }
                     }
                     card.addView(durLabel)
 
                     val nameLabel = TextView(context).apply {
                         text = clip.name
-                        textSize = 8f
+                        textSize = 10f
                         maxLines = 1
                         typeface = Typeface.MONOSPACE
+                        setTypeface(typeface, Typeface.BOLD)
                         setTextColor(Color.parseColor("#F59E0B"))
-                        setBackgroundColor(Color.parseColor("#C0000000"))
-                        setPadding(dp(4), dp(3), dp(4), dp(3))
+                        setBackgroundColor(Color.parseColor("#CC000000"))
+                        setPadding(dp(7), dp(5), dp(7), dp(5))
                         layoutParams = FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -270,13 +284,14 @@ class GalleryDialog(
         val topRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(4), dp(8), dp(6))
+            setPadding(dp(8), dp(4), dp(8), dp(8))
         }
         val nameTv = TextView(context).apply {
             text = clip.name
             setTextColor(Color.WHITE)
             typeface = Typeface.MONOSPACE
-            textSize = 12f
+            setTypeface(typeface, Typeface.BOLD)
+            textSize = 14f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
 
@@ -308,55 +323,86 @@ class GalleryDialog(
                     videoView.foreground = null
                 }
             }
-        }
+        }.apply { minimumWidth = dp(64) }
 
-        val closePlayerBtn = makePillButton("✕", "#27272A", Color.WHITE) {
+        val closePlayerBtn = makePillButton("\u2715", "#27272A", Color.WHITE) {
             videoView.stopPlayback()
             container.visibility = View.GONE
+        }.apply {
+            textSize = 16f
+            minimumWidth = dp(54)
         }
 
         topRow.addView(nameTv)
         topRow.addView(lutBtn)
-        topRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        topRow.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(10), 1) })
         topRow.addView(closePlayerBtn)
         col.addView(topRow)
         col.addView(videoHolder)
 
-        // Bottom Controls Bar
+        // Bottom Controls Bar with larger touch targets & classic Share icon
         val bar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(8), dp(8), dp(4))
+            setPadding(dp(8), dp(10), dp(8), dp(6))
         }
 
-        lateinit var playBtn: TextView
-        playBtn = makePillButton("❚❚", "#3F3F46", Color.WHITE) {
-            if (videoView.isPlaying) {
-                videoView.pause()
-                playBtn.text = "▶"
-            } else {
-                videoView.start()
-                playBtn.text = "❚❚"
+        val playIconView = PlayPauseIconView(context).apply {
+            isPlayingIcon = true
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        }
+        val playBtn = FrameLayout(context).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(50))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#3F3F46"))
+                cornerRadius = dp(10).toFloat()
+            }
+            addView(playIconView)
+            setOnClickListener {
+                if (videoView.isPlaying) {
+                    videoView.pause()
+                    playIconView.isPlayingIcon = false
+                } else {
+                    videoView.start()
+                    playIconView.isPlayingIcon = true
+                }
             }
         }
 
         val seekBar = SeekBar(context).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(8)
+                rightMargin = dp(8)
+            }
         }
 
-        val shareBtn = makePillButton("Compartir", "#B45309", Color.WHITE) {
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "video/mp4"
-                putExtra(Intent.EXTRA_STREAM, clip.uri)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // Classic 3-node Share Icon button
+        val shareIconView = ShareIconView(context).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        }
+        val shareBtn = FrameLayout(context).apply {
+            contentDescription = "Compartir"
+            layoutParams = LinearLayout.LayoutParams(dp(60), dp(50))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B45309"))
+                cornerRadius = dp(10).toFloat()
             }
-            context.startActivity(Intent.createChooser(intent, "Compartir ${clip.name}"))
+            addView(shareIconView)
+            setOnClickListener {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "video/mp4"
+                    putExtra(Intent.EXTRA_STREAM, clip.uri)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(Intent.createChooser(intent, "Compartir ${clip.name}"))
+            }
         }
 
         val deleteBtn = makePillButton("Borrar", "#27272A", Color.parseColor("#F87171")) { btn ->
             if (!deleteArmed) {
                 deleteArmed = true
-                btn.text = "¿Seguro?"
+                btn.text = "\u00BFSeguro?"
                 (btn.background as? GradientDrawable)?.setColor(Color.parseColor("#991B1B"))
             } else {
                 try {
@@ -369,12 +415,15 @@ class GalleryDialog(
                     Toast.makeText(context, "No se pudo borrar el archivo", Toast.LENGTH_SHORT).show()
                 }
             }
+        }.apply {
+            minimumHeight = dp(50)
+            minimumWidth = dp(88)
         }
 
         bar.addView(playBtn)
         bar.addView(seekBar)
         bar.addView(shareBtn)
-        bar.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(6), 1) })
+        bar.addView(View(context).apply { layoutParams = LinearLayout.LayoutParams(dp(10), 1) })
         bar.addView(deleteBtn)
         col.addView(bar)
 
@@ -393,7 +442,7 @@ class GalleryDialog(
             seekBar.max = mp.duration.coerceAtLeast(1)
             mp.isLooping = true
             videoView.start()
-            playBtn.text = "❚❚"
+            playIconView.isPlayingIcon = true
             mainHandler.post(progressTick)
         }
 
@@ -411,13 +460,16 @@ class GalleryDialog(
     private fun makePillButton(label: String, bgHex: String, textColor: Int, onClick: (TextView) -> Unit): TextView {
         return TextView(context).apply {
             text = label
-            textSize = 10f
+            textSize = 13f
             typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
             setTextColor(textColor)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minimumHeight = dp(46)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
-                cornerRadius = dp(7).toFloat()
+                cornerRadius = dp(10).toFloat()
             }
             setOnClickListener { onClick(this) }
         }
@@ -425,8 +477,84 @@ class GalleryDialog(
 
     private fun formatMs(ms: Long): String {
         val sec = (ms / 1000L).coerceAtLeast(0L)
-        return String.format("%02d:%02d", sec / 60, sec % 60)
+        return String.format(Locale.US, "%02d:%02d", sec / 60, sec % 60)
     }
 
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
+
+    private class ShareIconView(context: Context) : View(context) {
+        private val density = context.resources.displayMetrics.density
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f * density
+            strokeCap = Paint.Cap.ROUND
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val s = minOf(width, height) * 0.30f
+            val lx = cx - s * 0.82f
+            val ly = cy
+            val rx = cx + s * 0.78f
+            val ty = cy - s * 0.90f
+            val by = cy + s * 0.90f
+            val r = 3.6f * density
+
+            canvas.drawLine(lx, ly, rx, ty, linePaint)
+            canvas.drawLine(lx, ly, rx, by, linePaint)
+            canvas.drawCircle(lx, ly, r, dotPaint)
+            canvas.drawCircle(rx, ty, r, dotPaint)
+            canvas.drawCircle(rx, by, r, dotPaint)
+        }
+    }
+
+    private class PlayPauseIconView(context: Context) : View(context) {
+        var isPlayingIcon: Boolean = false
+            set(value) {
+                field = value
+                invalidate()
+            }
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+        private val path = Path()
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            val cx = width / 2f
+            val cy = height / 2f
+            val h = minOf(width, height) * 0.68f
+            if (isPlayingIcon) {
+                val barW = h * 0.28f
+                val gap = h * 0.26f
+                val halfH = h * 0.46f
+                val r = barW * 0.28f
+                canvas.drawRoundRect(
+                    RectF(cx - gap * 0.5f - barW, cy - halfH, cx - gap * 0.5f, cy + halfH),
+                    r, r, paint
+                )
+                canvas.drawRoundRect(
+                    RectF(cx + gap * 0.5f, cy - halfH, cx + gap * 0.5f + barW, cy + halfH),
+                    r, r, paint
+                )
+            } else {
+                val halfH = h * 0.48f
+                val halfW = h * 0.42f
+                path.reset()
+                path.moveTo(cx - halfW * 0.72f, cy - halfH)
+                path.lineTo(cx + halfW * 1.05f, cy)
+                path.lineTo(cx - halfW * 0.72f, cy + halfH)
+                path.close()
+                canvas.drawPath(path, paint)
+            }
+        }
+    }
 }

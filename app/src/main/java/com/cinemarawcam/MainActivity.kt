@@ -72,6 +72,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isGlReady = false
     private var surfaceCallbackAdded = false
     private var lastViewportRect = Rect()
+    private var isStartingRecording = false
     private var isRecording = false
     private var recStartMs = 0L
     private var clipCounter = 1
@@ -270,6 +271,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         super.onPause()
+        isStartingRecording = false
         if (isRecording) {
             stopRecordingSafely()
         }
@@ -351,43 +353,59 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // ================= RECORDING START / STOP + SONY SOUND FX =================
+    // ================= RECORDING START / STOP (ZERO BEEP BLEED INTO MP4) =================
     private fun toggleRecording() {
+        if (isStartingRecording) return
         if (!isRecording) {
-            val fileName = ClipNaming.buildFileName(clipCounter, state.colorProfile, state.resFormat)
-            val encSurface = recorder.startRecording(cameraController.currentVideoSize, state, fileName)
-            if (encSurface == null) {
-                Toast.makeText(this, "No se pudo iniciar la grabaci\u00F3n", Toast.LENGTH_SHORT).show()
-                return
+            isStartingRecording = true
+            // Play Sony start tone completely BEFORE opening microphone & encoder
+            soundFx.playRecStart {
+                runOnUiThread {
+                    if (!isStartingRecording || isFinishing || isDestroyed || !isGlReady) {
+                        isStartingRecording = false
+                        return@runOnUiThread
+                    }
+                    isStartingRecording = false
+                    beginActualRecording()
+                }
             }
-            soundFx.playRecStart()
-            isRecording = true
-            recStartMs = System.currentTimeMillis()
-            txtDropFrames.text = "0 DF"
-            txtDropFrames.setTextColor(Color.parseColor("#34D399"))
-            glRenderer.attachEncoderSurface(
-                encSurface,
-                cameraController.currentVideoSize.width,
-                cameraController.currentVideoSize.height
-            ) { tsNs ->
-                recorder.onVideoFrameRendered(tsNs)
-            }
-            recBorderView.visibility = View.VISIBLE
-            (recInnerDot.background as? GradientDrawable)?.cornerRadius = dp(7).toFloat()
-            recInnerDot.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
-            mainHandler.post(timecodeTick)
         } else {
             stopRecordingSafely()
         }
     }
 
+    private fun beginActualRecording() {
+        val fileName = ClipNaming.buildFileName(clipCounter, state.colorProfile, state.resFormat)
+        val encSurface = recorder.startRecording(cameraController.currentVideoSize, state, fileName)
+        if (encSurface == null) {
+            Toast.makeText(this, "No se pudo iniciar la grabaci\u00F3n", Toast.LENGTH_SHORT).show()
+            return
+        }
+        isRecording = true
+        recStartMs = System.currentTimeMillis()
+        txtDropFrames.text = "0 DF"
+        txtDropFrames.setTextColor(Color.parseColor("#34D399"))
+        glRenderer.attachEncoderSurface(
+            encSurface,
+            cameraController.currentVideoSize.width,
+            cameraController.currentVideoSize.height
+        ) { tsNs ->
+            recorder.onVideoFrameRendered(tsNs)
+        }
+        recBorderView.visibility = View.VISIBLE
+        (recInnerDot.background as? GradientDrawable)?.cornerRadius = dp(7).toFloat()
+        recInnerDot.layoutParams = FrameLayout.LayoutParams(dp(28), dp(28), Gravity.CENTER)
+        mainHandler.post(timecodeTick)
+    }
+
     private fun stopRecordingSafely() {
         if (!isRecording) return
         isRecording = false
-        soundFx.playRecStop()
         mainHandler.removeCallbacks(timecodeTick)
         glRenderer.detachEncoderSurface()
         recorder.stopRecording()
+        // Play Sony stop tone AFTER microphone & MP4 muxer are completely closed
+        soundFx.playRecStop()
         clipCounter++
         recBorderView.visibility = View.GONE
         (recInnerDot.background as? GradientDrawable)?.cornerRadius = dp(24).toFloat()
@@ -560,7 +578,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         rootLayout.addView(txtOgBadge)
 
-        // 5. TOP BAR (Bigger, thumb-friendly buttons)
+        // 5. TOP BAR
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
@@ -692,7 +710,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         topBar.addView(topRightCol)
         rootLayout.addView(topBar)
 
-        // 6. UNIFIED BOTTOM DOCK: [HISTOGRAM] <-> [EXPOSURE METER] <-> [TOOLS | LENS | IRIS | ISO | SHUTTER | 180° | WB | FREE] <-> [AUDIO]
+        // 6. UNIFIED BOTTOM DOCK
         val bottomDock = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
@@ -703,7 +721,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ).apply { setMargins(dp(10), 0, dp(10), dp(8)) }
         }
 
-        // 6a. Collapsible Histogram
         val histSlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -754,12 +771,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         histSlot.addView(histDrawer)
         histSlot.addView(histEdgeBtn)
 
-        // 6b. Real-time Exposure Meter (placed right between Histogram and TOOLS)
         exposureMeterView = ExposureMeterView(this).apply {
             layoutParams = LinearLayout.LayoutParams(dp(108), dp(52))
         }
 
-        // 6c. Manual Controls Bar (starting with TOOLS on the left of LENS)
         val manualBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -784,7 +799,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         btnLens = makeManualCell("LENS", "1x", true) {
-            if (isRecording || !isGlReady) return@makeManualCell
+            if (isRecording || isStartingRecording || !isGlReady) return@makeManualCell
             if (cameraController.availableLenses.size <= 1) {
                 Toast.makeText(this@MainActivity, "Solo 1 lente trasero disponible", Toast.LENGTH_SHORT).show()
                 return@makeManualCell
@@ -825,7 +840,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         }
 
-        // 6d. Audio Bar (Bottom-Right)
         val audioBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -867,7 +881,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         bottomDock.addView(audioBar)
         rootLayout.addView(bottomDock)
 
-        // 7. RIGHT RAIL (ADDED BEFORE POPOVERS SO MIC MENU ALWAYS FLOATS ON TOP OF GALLERY & AE/AF)
+        // 7. RIGHT RAIL
         val rightWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -992,7 +1006,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rightWrap.addView(rightRail)
         rootLayout.addView(rightWrap)
 
-        // 8. FLOATING POPOVERS & DRAWERS (ADDED LAST + HIGH Z-ELEVATION SO THEY ALWAYS SIT ON TOP)
+        // 8. FLOATING POPOVERS & DRAWERS (ALWAYS ON TOP)
         toolsDrawer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1176,7 +1190,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     // ================= POPUP MENUS =================
     private fun showResFpsMenu() {
-        if (isRecording) return
+        if (isRecording || isStartingRecording) return
         val menu = PopupMenu(this, btnResFps)
         var itemId = 0
         val pairs = mutableListOf<Pair<ResFormat, Int>>()
@@ -1205,7 +1219,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun showBitrateMenu() {
-        if (isRecording) return
+        if (isRecording || isStartingRecording) return
         val menu = PopupMenu(this, btnBitrate)
         val options = listOf(
             Triple("10-bit \u00B7 50M", true, 50),
