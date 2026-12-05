@@ -363,7 +363,7 @@ class CinemaRecorder(
                 val outIdx = try { codec.dequeueOutputBuffer(info, 0) } catch (_: Exception) { -1 }
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     synchronized(muxerLock) {
-                        val m = muxer ?: break
+                        val m = muxer ?: return@synchronized
                         if (audioTrackIndex == -1) {
                             audioTrackIndex = m.addTrack(codec.outputFormat)
                             tryStartMuxerLocked(m)
