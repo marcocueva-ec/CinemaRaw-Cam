@@ -43,7 +43,6 @@ const mat3 M_709_TO_REC2020 = mat3(
     vec3(0.0433140, 0.0113630, 0.8955952)
 );
 
-// Rec.709 inverse EOTF with linear shadow toe (precomputed reciprocals for Adreno ALU speed)
 vec3 rec709ToLinear(vec3 c) {
     vec3 v = max(c, vec3(0.0001));
     vec3 lo = v * 0.222222;
@@ -51,7 +50,6 @@ vec3 rec709ToLinear(vec3 c) {
     return mix(lo, hi, step(vec3(0.081), v));
 }
 
-// Official Sony S-Log3 OETF (18% linear = 420/1023 = 41.05% IRE, precomputed constants)
 vec3 linearToSLog3(vec3 x) {
     vec3 v = max(x, vec3(0.0));
     vec3 hi = vec3(0.410557) + log2((v + vec3(0.01)) * 5.263158) * 0.076949;
@@ -59,7 +57,6 @@ vec3 linearToSLog3(vec3 x) {
     return clamp(mix(lo, hi, step(vec3(0.01125), v)), 0.0, 1.0);
 }
 
-// Official Apple Log OETF
 vec3 linearToAppleLog(vec3 x) {
     vec3 v = max(x, vec3(0.0));
     vec3 d = v + vec3(0.056411);
@@ -68,7 +65,6 @@ vec3 linearToAppleLog(vec3 x) {
     return clamp(mix(lo, hi, step(vec3(0.01), v)), 0.0, 1.0);
 }
 
-// Custom Moto Log optimized for 10-stop LYTIA-700C latitude
 vec3 linearToMotoLog(vec3 x) {
     vec3 v = max(x, vec3(0.0));
     return clamp(vec3(0.41) + 0.082783 * log2((v + vec3(0.012)) * 5.208333), 0.0, 1.0);
@@ -85,9 +81,29 @@ vec3 getFalseColor(float luma) {
 
 void main() {
     vec3 src = texture(sTexture, vTexCoord).rgb;
+
+    // Fast path for 709 Monitor Preview: skip pow/log2/mat3 completely when FC & Zebras are off
+    if (uIsPreview == 1 && uLogProfile > 0 && uLut709 == 1 && uFalseColor == 0 && uZebras == 0) {
+        float rT = clamp(1.0 + uWbAB * 0.015 - uWbGM * 0.006, 0.80, 1.22);
+        float gT = clamp(1.0 + uWbGM * 0.014, 0.80, 1.22);
+        float bT = clamp(1.0 - uWbAB * 0.015 - uWbGM * 0.006, 0.80, 1.22);
+        vec3 displayColor = clamp(src * vec3(rT, gT, bT), 0.0, 1.0);
+        if (uPeaking == 1) {
+            vec3 dx = texture(sTexture, vTexCoord + vec2(uTexelSize.x, 0.0)).rgb -
+                      texture(sTexture, vTexCoord - vec2(uTexelSize.x, 0.0)).rgb;
+            vec3 dy = texture(sTexture, vTexCoord + vec2(0.0, uTexelSize.y)).rgb -
+                      texture(sTexture, vTexCoord - vec2(0.0, uTexelSize.y)).rgb;
+            if (length(dx) + length(dy) > 0.34) {
+                displayColor = vec3(1.0, 0.15, 0.15);
+            }
+        }
+        fragColor = vec4(displayColor, 1.0);
+        return;
+    }
+
     vec3 lin = rec709ToLinear(src);
 
-    // Fine Sony-style A-B / G-M filter in linear light
+    // Fine Sony-style A-B / G-M filter in linear light (encoder + stills + full preview)
     float rTint = clamp(1.0 + uWbAB * 0.032 - uWbGM * 0.012, 0.65, 1.45);
     float gTint = clamp(1.0 + uWbGM * 0.030, 0.65, 1.45);
     float bTint = clamp(1.0 - uWbAB * 0.032 - uWbGM * 0.012, 0.65, 1.45);

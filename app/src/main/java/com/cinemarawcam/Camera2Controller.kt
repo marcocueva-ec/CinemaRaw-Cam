@@ -88,7 +88,7 @@ class Camera2Controller(
         if (!wantAe && !wantAwb) return
 
         val now = System.currentTimeMillis()
-        if (now - lastTelemetryReportMs < 240L) return
+        if (now - lastTelemetryReportMs < 650L) return
         lastTelemetryReportMs = now
 
         var measuredIso: Int? = null
@@ -503,7 +503,9 @@ class Camera2Controller(
         builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
         builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
 
+        builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
         builder.set(CaptureRequest.CONTROL_AE_LOCK, s.aeAfLocked)
 

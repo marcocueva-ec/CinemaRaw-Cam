@@ -350,7 +350,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     changed = true
                 }
                 if (changed) {
-                    syncManualBarLabels()
+                    if (isRecording) {
+                        if (state.autoExposure) {
+                            btnIso.text = "ISO\nA ${state.iso}"
+                            btnShutter.text = "SHUTTER\nA 1/${state.shutterDenom}"
+                        }
+                    } else {
+                        syncManualBarLabels()
+                    }
                 }
             }
         }

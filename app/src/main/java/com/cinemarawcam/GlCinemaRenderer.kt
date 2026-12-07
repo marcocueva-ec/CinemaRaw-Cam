@@ -382,9 +382,11 @@ class GlCinemaRenderer(
             encElapsedMs = (System.nanoTime() - encStartNs) / 1_000_000L
         }
 
-        // PASS 2: Preview Surface (if GPU is near frame budget during 4K REC, skip 1 preview frame to guarantee 0 DF)
+        // PASS 2: Preview Surface (during 4K >=30fps REC, halve preview rate so Adreno 710 locks 30fps encoder at 0 DF)
+        val isHeavy4k30 = recordingNow && encoderWidth >= 3840 && state.fps >= 30
         val frameBudgetMs = (1000L / state.fps.coerceAtLeast(1)) - 14L
-        val skipPreviewToSaveFrame = recordingNow && encElapsedMs > frameBudgetMs && (frameCounter and 1) == 1
+        val skipPreviewToSaveFrame = (isHeavy4k30 && (frameCounter and 1) == 1) ||
+            (recordingNow && encElapsedMs > frameBudgetMs && (frameCounter and 1) == 1)
         if (!skipPreviewToSaveFrame) {
             GLES30.glViewport(0, 0, previewWidth, previewHeight)
             GLES30.glClearColor(0f, 0f, 0f, 1f)
