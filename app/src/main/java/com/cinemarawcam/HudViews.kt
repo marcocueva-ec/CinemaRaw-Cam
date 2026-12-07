@@ -11,32 +11,38 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.animation.DecelerateInterpolator
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
+/**
+ * Translucent Fujifilm-style real-time Luma Histogram with Cyan 41% IRE Log middle-grey marker.
+ */
 class FujiHistogramView(context: Context) : View(context) {
     private var bins = IntArray(64)
     private val path = Path()
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(68, 12, 16, 22)
+        color = Color.argb(85, 10, 14, 18)
         style = Paint.Style.FILL
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(46, 255, 255, 255)
+        color = Color.argb(65, 34, 211, 238)
         style = Paint.Style.STROKE
         strokeWidth = 1.5f
     }
     private val curvePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(228, 255, 255, 255)
+        color = Color.argb(225, 224, 247, 250)
         style = Paint.Style.FILL
     }
     private val ire41Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(135, 34, 211, 238)
-        strokeWidth = 1.5f
+        color = Color.argb(150, 34, 211, 238)
+        strokeWidth = 1.6f
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(210, 255, 255, 255)
@@ -78,11 +84,14 @@ class FujiHistogramView(context: Context) : View(context) {
 
         labelPaint.color = Color.argb(190, 255, 255, 255)
         canvas.drawText("LUMA", 8f, 18f, labelPaint)
-        labelPaint.color = Color.argb(230, 34, 211, 238)
+        labelPaint.color = Color.argb(235, 34, 211, 238)
         canvas.drawText("41%", w - 38f, 18f, labelPaint)
     }
 }
 
+/**
+ * Cinema Touch-to-Focus Reticle in Cyan turning Emerald on AF Lock.
+ */
 class FocusReticleView(context: Context) : View(context) {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var fx = -1f
@@ -107,7 +116,9 @@ class FocusReticleView(context: Context) : View(context) {
         strokeWidth = 4.4f * density
         strokeCap = Paint.Cap.SQUARE
     }
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 10f * density
         textAlign = Paint.Align.CENTER
@@ -165,7 +176,11 @@ class FocusReticleView(context: Context) : View(context) {
         val baseHalf = 30f * density * animScale
         val cornerLen = 11f * density * animScale
         val a = (reticleAlpha * 255f).toInt().coerceIn(0, 255)
-        val mainColor = if (focusedLocked) Color.argb(a, 52, 211, 153) else Color.argb(a, 34, 211, 238)
+        val mainColor = if (focusedLocked) {
+            Color.argb(a, 52, 211, 153)
+        } else {
+            Color.argb(a, 34, 211, 238)
+        }
 
         bracketPaint.color = mainColor
         dotPaint.color = mainColor
@@ -195,25 +210,28 @@ class FocusReticleView(context: Context) : View(context) {
     }
 }
 
+/**
+ * Reference guidelines overlay (3x3, 2.35:1, 2.39:1, 9:16 REF NO CROP) strictly matched to active sensor viewport.
+ */
 class ReferenceGridView(context: Context) : View(context) {
     private var gridMode: GridMode = GridMode.OFF
     private var viewportRect: Rect = Rect()
 
     private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(90, 255, 255, 255)
+        color = Color.argb(95, 255, 255, 255)
         strokeWidth = 1.5f
     }
     private val maskPaint = Paint().apply {
-        color = Color.argb(72, 0, 0, 0)
+        color = Color.argb(82, 0, 0, 0)
         style = Paint.Style.FILL
     }
     private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(205, 34, 211, 238)
+        color = Color.argb(215, 34, 211, 238)
         strokeWidth = 2f
         pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(230, 103, 232, 249)
+        color = Color.argb(235, 34, 211, 238)
         textSize = 22f
         isFakeBoldText = true
     }
@@ -248,12 +266,12 @@ class ReferenceGridView(context: Context) : View(context) {
             }
             GridMode.VERTICAL_916 -> {
                 val activeW = vh * (9f / 16f)
-                val sideW = max(0f, (vw - activeW) / 2f)
-                canvas.drawRect(l, t, l + sideW, b, maskPaint)
-                canvas.drawRect(r - sideW, t, r, b, maskPaint)
-                canvas.drawLine(l + sideW, t, l + sideW, b, dashPaint)
-                canvas.drawLine(r - sideW, t, r - sideW, b, dashPaint)
-                canvas.drawText("9:16 REF", l + sideW + 12f, t + 30f, badgePaint)
+                val barW = max(0f, (vw - activeW) / 2f)
+                canvas.drawRect(l, t, l + barW, b, maskPaint)
+                canvas.drawRect(r - barW, t, r, b, maskPaint)
+                canvas.drawLine(l + barW, t, l + barW, b, dashPaint)
+                canvas.drawLine(r - barW, t, r - barW, b, dashPaint)
+                canvas.drawText("9:16 VERTICAL REF", l + barW + 12f, t + 30f, badgePaint)
             }
             GridMode.SCOPE_235, GridMode.SCOPE_239 -> {
                 val targetAspect = if (gridMode == GridMode.SCOPE_235) 2.35f else 2.39f
@@ -263,14 +281,17 @@ class ReferenceGridView(context: Context) : View(context) {
                 canvas.drawRect(l, b - barH, r, b, maskPaint)
                 canvas.drawLine(l, t + barH, r, t + barH, dashPaint)
                 canvas.drawLine(l, b - barH, r, b - barH, dashPaint)
-                val txt = if (gridMode == GridMode.SCOPE_235) "2.35:1 REF" else "2.39:1 REF"
-                canvas.drawText(txt, r - 140f, t + barH + 26f, badgePaint)
+                val txt = if (gridMode == GridMode.SCOPE_235) "2.35:1 REF (NO CROP)" else "2.39:1 REF (NO CROP)"
+                canvas.drawText(txt, r - 230f, t + barH + 26f, badgePaint)
             }
             GridMode.OFF -> {}
         }
     }
 }
 
+/**
+ * Artificial Horizon Level (0 deg) turning emerald green when perfectly level.
+ */
 class HorizonLevelView(context: Context) : View(context) {
     private var rollDeg = 0f
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -314,6 +335,9 @@ class HorizonLevelView(context: Context) : View(context) {
     }
 }
 
+/**
+ * Horizontal Stereo VU Meter (L/R) with Peak Hold.
+ */
 class HorizontalVuMeterView(context: Context) : View(context) {
     private var levelL = 0f
     private var levelR = 0f
@@ -321,7 +345,7 @@ class HorizontalVuMeterView(context: Context) : View(context) {
     private var peakR = 0f
 
     private val trackPaint = Paint().apply {
-        color = Color.argb(160, 0, 0, 0)
+        color = Color.argb(165, 0, 0, 0)
         style = Paint.Style.FILL
     }
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -350,7 +374,7 @@ class HorizontalVuMeterView(context: Context) : View(context) {
             intArrayOf(
                 Color.parseColor("#22C55E"),
                 Color.parseColor("#22C55E"),
-                Color.parseColor("#06B6D4"),
+                Color.parseColor("#F59E0B"),
                 Color.parseColor("#EF4444")
             ),
             floatArrayOf(0f, 0.65f, 0.84f, 1f),
@@ -363,6 +387,7 @@ class HorizontalVuMeterView(context: Context) : View(context) {
         val w = width.toFloat()
         val barLeft = 22f
         val barW = (w - barLeft - 4f).coerceAtLeast(10f)
+
         drawChannel(canvas, "L", 10f, barLeft, barW, levelL, peakL)
         drawChannel(canvas, "R", 30f, barLeft, barW, levelR, peakR)
     }
@@ -378,5 +403,231 @@ class HorizontalVuMeterView(context: Context) : View(context) {
             val px = left + barW * peak
             canvas.drawLine(px, top, px, top + barH, peakPaint)
         }
+    }
+}
+
+/**
+ * Smooth Vertical Cinema Slider (bottom = 0.0, top = 1.0) with drag start/end callbacks for MF auto Focus Peaking.
+ */
+class VerticalCinemaSliderView(context: Context) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    var fraction: Float = 0.5f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+    var onValueChanged: ((Float) -> Unit)? = null
+    var onDragStateChanged: ((Boolean) -> Unit)? = null
+
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(145, 39, 39, 42)
+        style = Paint.Style.FILL
+    }
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#06B6D4")
+        style = Paint.Style.FILL
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(90, 255, 255, 255)
+        strokeWidth = 1.2f * density
+    }
+    private val thumbOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#22D3EE")
+        style = Paint.Style.FILL
+    }
+    private val thumbInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val pad = 14f * density
+        val usableH = (height - pad * 2f).coerceAtLeast(1f)
+        when (event.action) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                onDragStateChanged?.invoke(true)
+                updateFromY(event.y, pad, usableH)
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                updateFromY(event.y, pad, usableH)
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                onDragStateChanged?.invoke(false)
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    private fun updateFromY(y: Float, pad: Float, usableH: Float) {
+        val norm = (1f - ((y - pad) / usableH)).coerceIn(0f, 1f)
+        if (abs(norm - fraction) > 0.002f) {
+            fraction = norm
+            onValueChanged?.invoke(fraction)
+        }
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width * 0.5f
+        val pad = 14f * density
+        val top = pad
+        val bot = height - pad
+        val trackHalfW = 4f * density
+
+        // Ticks on the sides
+        for (i in 0..8) {
+            val ty = top + ((bot - top) * i / 8f)
+            val major = (i % 4 == 0)
+            val tickW = if (major) 7f * density else 4f * density
+            canvas.drawLine(cx - trackHalfW - 3f * density - tickW, ty, cx - trackHalfW - 3f * density, ty, tickPaint)
+            canvas.drawLine(cx + trackHalfW + 3f * density, ty, cx + trackHalfW + 3f * density + tickW, ty, tickPaint)
+        }
+
+        // Background track
+        canvas.drawRoundRect(
+            RectF(cx - trackHalfW, top, cx + trackHalfW, bot),
+            trackHalfW, trackHalfW, trackPaint
+        )
+
+        // Active Cyan fill
+        val thumbY = bot - (bot - top) * fraction
+        canvas.drawRoundRect(
+            RectF(cx - trackHalfW, thumbY, cx + trackHalfW, bot),
+            trackHalfW, trackHalfW, fillPaint
+        )
+
+        // Thumb pill
+        val tw = 13f * density
+        val th = 6.5f * density
+        canvas.drawRoundRect(RectF(cx - tw, thumbY - th, cx + tw, thumbY + th), th, th, thumbOuterPaint)
+        canvas.drawRoundRect(
+            RectF(cx - tw * 0.55f, thumbY - th * 0.35f, cx + tw * 0.55f, thumbY + th * 0.35f),
+            2f * density, 2f * density, thumbInnerPaint
+        )
+    }
+}
+
+/**
+ * Sony-style C.Temp./Filter 2D Color Grid (A-B: -7..+7 horizontal, G-M: -7..+7 vertical).
+ */
+class SonyWbGridView(context: Context) : View(context) {
+    private val density = context.resources.displayMetrics.density
+    var wbAB: Int = 0
+        set(value) {
+            field = value.coerceIn(-7, 7)
+            invalidate()
+        }
+    var wbGM: Int = 0
+        set(value) {
+            field = value.coerceIn(-7, 7)
+            invalidate()
+        }
+
+    var onGridChanged: ((Int, Int) -> Unit)? = null
+
+    private val cellPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val gridLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(95, 10, 10, 14)
+        style = Paint.Style.STROKE
+        strokeWidth = 1f * density
+    }
+    private val axisPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 255, 255, 255)
+        style = Paint.Style.STROKE
+        strokeWidth = 1.4f * density
+    }
+    private val dotOuter = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.FILL
+    }
+    private val dotInner = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#06B6D4")
+        style = Paint.Style.FILL
+    }
+    private val lblPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 9.5f * density
+        typeface = Typeface.MONOSPACE
+        isFakeBoldText = true
+        textAlign = Paint.Align.CENTER
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val pad = 12f * density
+                val spanW = (width - pad * 2f).coerceAtLeast(1f)
+                val spanH = (height - pad * 2f).coerceAtLeast(1f)
+                val nx = ((event.x - pad) / spanW).coerceIn(0f, 1f)
+                val ny = ((event.y - pad) / spanH).coerceIn(0f, 1f)
+                val newAB = ((nx * 14f) - 7f).roundToInt().coerceIn(-7, 7)
+                val newGM = (7f - (ny * 14f)).roundToInt().coerceIn(-7, 7)
+                if (newAB != wbAB || newGM != wbGM) {
+                    wbAB = newAB
+                    wbGM = newGM
+                    onGridChanged?.invoke(wbAB, wbGM)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val pad = 12f * density
+        val left = pad
+        val top = pad
+        val right = width - pad
+        val bottom = height - pad
+        val spanW = (right - left).coerceAtLeast(1f)
+        val spanH = (bottom - top).coerceAtLeast(1f)
+        val cols = 15
+        val cw = spanW / cols
+        val ch = spanH / cols
+
+        for (gy in 0 until cols) {
+            val gmVal = 7 - gy // +7 top (Green), -7 bottom (Magenta)
+            for (gx in 0 until cols) {
+                val abVal = gx - 7 // -7 left (Blue), +7 right (Amber)
+                val r = (185 + abVal * 10 - gmVal * 6).coerceIn(40, 255)
+                val g = (185 + gmVal * 10 + abVal * 2).coerceIn(40, 255)
+                val b = (185 - abVal * 10 - gmVal * 6).coerceIn(40, 255)
+                cellPaint.color = Color.rgb(r, g, b)
+                val cx0 = left + gx * cw
+                val cy0 = top + gy * ch
+                canvas.drawRect(cx0, cy0, cx0 + cw, cy0 + ch, cellPaint)
+                canvas.drawRect(cx0, cy0, cx0 + cw, cy0 + ch, gridLinePaint)
+            }
+        }
+
+        // Center axes
+        val midX = left + spanW * 0.5f
+        val midY = top + spanH * 0.5f
+        canvas.drawLine(midX, top, midX, bottom, axisPaint)
+        canvas.drawLine(left, midY, right, midY, axisPaint)
+
+        // Axis letters
+        canvas.drawText("G", midX, top - 2.5f * density, lblPaint)
+        canvas.drawText("M", midX, bottom + 9.5f * density, lblPaint)
+        canvas.drawText("B", left - 6f * density, midY + 3.5f * density, lblPaint)
+        canvas.drawText("A", right + 6f * density, midY + 3.5f * density, lblPaint)
+
+        // Active dot
+        val dotX = left + ((wbAB + 7) + 0.5f) * cw
+        val dotY = top + ((7 - wbGM) + 0.5f) * ch
+        canvas.drawCircle(dotX, dotY, 5.5f * density, dotOuter)
+        canvas.drawCircle(dotX, dotY, 3.6f * density, dotInner)
     }
 }

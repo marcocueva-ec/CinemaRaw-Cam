@@ -35,7 +35,7 @@ class GlCinemaRenderer(
         private const val EGL_RECORDABLE_ANDROID = 0x3142
     }
 
-    private val glThread = HandlerThread("CinemaRawGL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
+    private val glThread = HandlerThread("CinemaRawGL", Process.THREAD_PRIORITY_URGENT_DISPLAY).apply { start() }
     private val glHandler = Handler(glThread.looper)
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -99,10 +99,6 @@ class GlCinemaRenderer(
     private var uWbGMLoc = -1
     private var uTexelSizeLoc = -1
 
-    fun requestStillCapture(callback: (Bitmap?) -> Unit) {
-        pendingStillCallback = callback
-    }
-
     fun initPreview(previewSurface: Surface, width: Int, height: Int, onReady: () -> Unit) {
         glHandler.post {
             if (isReleased.get()) return@post
@@ -142,6 +138,14 @@ class GlCinemaRenderer(
             notifyViewportIfChanged(computeViewportRect(currentDesiredAngle()))
             onReady()
         }
+    }
+
+    fun captureStill(onCaptured: (Bitmap?) -> Unit) {
+        if (isReleased.get()) {
+            onCaptured(null)
+            return
+        }
+        pendingStillCallback = onCaptured
     }
 
     private fun setupHistogramFbo() {
@@ -349,26 +353,7 @@ class GlCinemaRenderer(
         val vp = computeViewportRect(desiredAngle)
         notifyViewportIfChanged(vp)
 
-        // PASS 1: Preview Surface
-        GLES30.glViewport(0, 0, previewWidth, previewHeight)
-        GLES30.glClearColor(0f, 0f, 0f, 1f)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
-
-        val glBottom = previewHeight - vp.bottom
-        GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
-        drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
-
-        // Optional Still Capture (captures exact preview viewport cleanly without blocking normal frames)
-        val stillCb = pendingStillCallback
-        if (stillCb != null) {
-            pendingStillCallback = null
-            val bmp = readViewportBitmap(vp.left, glBottom, vp.width(), vp.height())
-            stillCb(bmp)
-        }
-
-        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-
-        // PASS 2: Video Encoder Surface (rebased to 0ns so MP4 starts cleanly at 00:00)
+        // PASS 1: Video Encoder Surface FIRST so recording frames get top GPU priority (zero 22fps lag)
         val recordingNow = encoderEglSurface != EGL14.EGL_NO_SURFACE
         if (recordingNow) {
             val encDisplayDeg = if (displayDeg == 270) 270 else 90
@@ -393,31 +378,83 @@ class GlCinemaRenderer(
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
         }
 
-        // PASS 3: Pause glReadPixels during REC so GPU keeps rock-solid 24fps with 0 dropped frames
+        // PASS 2: Preview Surface
+        GLES30.glViewport(0, 0, previewWidth, previewHeight)
+        GLES30.glClearColor(0f, 0f, 0f, 1f)
+        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+
+        val glBottom = previewHeight - vp.bottom
+        GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
+        drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
+        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+
+        // PASS 3: Optional Still PNG capture (clean frame without HUD/overlays)
+        val stillCb = pendingStillCallback
+        if (stillCb != null) {
+            pendingStillCallback = null
+            val encDisplayDeg = if (displayDeg == 270) 270 else 90
+            val stillAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
+            val stillTexMat = buildFinalTexMatrix(stillAngle)
+            val bmp = renderStillBitmap(state, stillTexMat)
+            stillCb(bmp)
+        }
+
+        // PASS 4: Histogram FBO (PAUSED during recording to maintain rock-solid 24fps!)
         frameCounter++
         if (!recordingNow && histogramVisibleProvider() && frameCounter % 10 == 0) {
             sampleHistogramFbo(state, previewTexMat)
         }
     }
 
-    private fun readViewportBitmap(x: Int, y: Int, w: Int, h: Int): Bitmap? {
-        if (w <= 0 || h <= 0) return null
+    private fun renderStillBitmap(state: CameraState, texMatrix: FloatArray): Bitmap? {
+        val capW = sensorWidth.coerceAtMost(1920)
+        val capH = ((capW.toFloat() * sensorHeight.toFloat()) / sensorWidth.coerceAtLeast(1).toFloat())
+            .roundToInt().coerceAtLeast(2)
+
+        val texArr = IntArray(1)
+        val fboArr = IntArray(1)
         return try {
-            val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
-            GLES30.glReadPixels(x, y, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
-            val flipped = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
-            val row = ByteArray(w * 4)
-            for (r in 0 until h) {
-                buf.position((h - 1 - r) * w * 4)
-                buf.get(row)
-                flipped.put(row)
+            GLES30.glGenTextures(1, texArr, 0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, texArr[0])
+            GLES30.glTexImage2D(
+                GLES30.GL_TEXTURE_2D, 0, GLES30.GL_RGBA,
+                capW, capH, 0,
+                GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, null
+            )
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MIN_FILTER, GLES30.GL_LINEAR)
+            GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+
+            GLES30.glGenFramebuffers(1, fboArr, 0)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, fboArr[0])
+            GLES30.glFramebufferTexture2D(
+                GLES30.GL_FRAMEBUFFER, GLES30.GL_COLOR_ATTACHMENT0,
+                GLES30.GL_TEXTURE_2D, texArr[0], 0
+            )
+            GLES30.glViewport(0, 0, capW, capH)
+            drawQuad(state, isPreview = 2, capW, capH, texMatrix)
+
+            val raw = ByteBuffer.allocateDirect(capW * capH * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(0, 0, capW, capH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, raw)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+
+            val rowBytes = capW * 4
+            val flipped = ByteBuffer.allocateDirect(capW * capH * 4).order(ByteOrder.nativeOrder())
+            val rowBuf = ByteArray(rowBytes)
+            for (y in 0 until capH) {
+                raw.position((capH - 1 - y) * rowBytes)
+                raw.get(rowBuf)
+                flipped.put(rowBuf)
             }
-            flipped.rewind()
-            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
-                copyPixelsFromBuffer(flipped)
-            }
+            flipped.position(0)
+            val bmp = Bitmap.createBitmap(capW, capH, Bitmap.Config.ARGB_8888)
+            bmp.copyPixelsFromBuffer(flipped)
+            bmp
         } catch (_: Exception) {
             null
+        } finally {
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
+            if (fboArr[0] != 0) GLES30.glDeleteFramebuffers(1, fboArr, 0)
+            if (texArr[0] != 0) GLES30.glDeleteTextures(1, texArr, 0)
         }
     }
 
@@ -456,16 +493,15 @@ class GlCinemaRenderer(
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
         val bins = IntArray(64)
-        for (y in 0 until histSampleH) {
-            for (x in 0 until histSampleW) {
-                val base = (y * histSampleW + x) * 4
-                val r = histBuffer.get(base).toInt() and 0xFF
-                val g = histBuffer.get(base + 1).toInt() and 0xFF
-                val b = histBuffer.get(base + 2).toInt() and 0xFF
-                val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-                val idx = (luma * 63f).toInt().coerceIn(0, 63)
-                bins[idx]++
-            }
+        val totalPixels = histSampleW * histSampleH
+        for (i in 0 until totalPixels) {
+            val base = i * 4
+            val r = histBuffer.get(base).toInt() and 0xFF
+            val g = histBuffer.get(base + 1).toInt() and 0xFF
+            val b = histBuffer.get(base + 2).toInt() and 0xFF
+            val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
+            val idx = (luma * 63f).toInt().coerceIn(0, 63)
+            bins[idx]++
         }
         onHistogramReady(bins)
     }

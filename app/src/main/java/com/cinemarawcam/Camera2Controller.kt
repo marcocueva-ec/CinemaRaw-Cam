@@ -88,7 +88,7 @@ class Camera2Controller(
         if (!wantAe && !wantAwb) return
 
         val now = System.currentTimeMillis()
-        if (now - lastTelemetryReportMs < 220L) return
+        if (now - lastTelemetryReportMs < 240L) return
         lastTelemetryReportMs = now
 
         var measuredIso: Int? = null
@@ -158,7 +158,9 @@ class Camera2Controller(
         val separateUltra = sortedDesc.lastOrNull {
             it.cameraId != main.cameraId && it.focalMm < main.focalMm * 0.78f
         }?.copy(tag = "0.5x", sensorName = "ULTRAWIDE", zoomRatio = 1.0f)
-        if (separateUltra != null) return listOf(main, separateUltra)
+        if (separateUltra != null) {
+            return listOf(main, separateUltra)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
@@ -175,7 +177,22 @@ class Camera2Controller(
                         }
                     }
                 }
-                if (bestPhys != null) return listOf(main, bestPhys)
+                if (bestPhys != null) {
+                    return listOf(main, bestPhys)
+                }
+            } catch (_: Exception) {}
+        }
+
+        for (probeId in listOf("2", "3", "4", "5")) {
+            if (candidates.any { it.cameraId == probeId }) continue
+            try {
+                val pChars = cameraManager.getCameraCharacteristics(probeId)
+                if (pChars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
+                val pFocal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
+                val pAp = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 2.2f
+                if (pFocal < main.focalMm * 0.78f) {
+                    return listOf(main, LensInfo(probeId, "0.5x", pFocal, pAp, "ULTRAWIDE", 1.0f))
+                }
             } catch (_: Exception) {}
         }
 
@@ -266,6 +283,8 @@ class Camera2Controller(
                     ?: texSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
                     ?: pool.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
                         .maxByOrNull { it.width * it.height }
+                    ?: texSizes.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
+                        .maxByOrNull { it.width * it.height }
                     ?: Size(1920, 1080)
             }
             ResFormat.FHD, ResFormat.EXPERIMENTAL -> {
@@ -331,7 +350,11 @@ class Camera2Controller(
         }
         applySettingsToBuilder(builder, state)
         try {
-            val cb = if (state.autoExposure || state.autoWb) repeatingCaptureCallback else null
+            val cb = if (state.autoExposure || state.autoWb || state.wbPreset == WbPreset.AWB) {
+                repeatingCaptureCallback
+            } else {
+                null
+            }
             session.setRepeatingRequest(builder.build(), cb, bgHandler)
         } catch (_: Exception) {}
     }
@@ -352,10 +375,22 @@ class Camera2Controller(
         val u: Float
         val v: Float
         when (desiredAngle) {
-            180 -> { u = 1f - normX.coerceIn(0f, 1f); v = 1f - normY.coerceIn(0f, 1f) }
-            90 -> { u = normY.coerceIn(0f, 1f); v = 1f - normX.coerceIn(0f, 1f) }
-            270 -> { u = 1f - normY.coerceIn(0f, 1f); v = normX.coerceIn(0f, 1f) }
-            else -> { u = normX.coerceIn(0f, 1f); v = normY.coerceIn(0f, 1f) }
+            180 -> {
+                u = 1f - normX.coerceIn(0f, 1f)
+                v = 1f - normY.coerceIn(0f, 1f)
+            }
+            90 -> {
+                u = normY.coerceIn(0f, 1f)
+                v = 1f - normX.coerceIn(0f, 1f)
+            }
+            270 -> {
+                u = 1f - normY.coerceIn(0f, 1f)
+                v = normX.coerceIn(0f, 1f)
+            }
+            else -> {
+                u = normX.coerceIn(0f, 1f)
+                v = normY.coerceIn(0f, 1f)
+            }
         }
 
         val sensorAspect = sensorRect.width().toFloat() / sensorRect.height().coerceAtLeast(1).toFloat()
@@ -435,16 +470,18 @@ class Camera2Controller(
     private fun resolveFpsRange(chars: CameraCharacteristics?, targetFps: Int): Range<Int> {
         val ranges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?: return Range(targetFps, targetFps)
-        ranges.firstOrNull { it.lower == targetFps && it.upper == targetFps }?.let { return it }
-        ranges.filter { it.upper == targetFps }.maxByOrNull { it.lower }?.let { return it }
-        ranges.filter { targetFps in it.lower..it.upper }.minByOrNull { it.upper - it.lower }?.let { return it }
-        return ranges.minByOrNull { abs(it.upper - targetFps) } ?: Range(targetFps, targetFps)
+        val desired = targetFps.coerceAtMost(60)
+        ranges.firstOrNull { it.lower == desired && it.upper == desired }?.let { return it }
+        ranges.filter { it.upper == desired }.maxByOrNull { it.lower }?.let { return it }
+        ranges.filter { desired in it.lower..it.upper }.minByOrNull { it.upper - it.lower }?.let { return it }
+        return ranges.minByOrNull { abs(it.upper - desired) } ?: Range(desired, desired)
     }
 
     private fun applySettingsToBuilder(builder: CaptureRequest.Builder, s: CameraState) {
         val chars = activeCharacteristics
+        val useAutoWb = s.autoWb || s.wbPreset == WbPreset.AWB
         readAutoExposure = s.autoExposure
-        readAutoWb = s.autoWb
+        readAutoWb = useAutoWb
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val zRange = chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
@@ -493,7 +530,7 @@ class Camera2Controller(
             builder.set(CaptureRequest.SENSOR_FRAME_DURATION, targetFrameDur)
         }
 
-        if (s.autoWb) {
+        if (useAutoWb) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.aeAfLocked)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
@@ -501,7 +538,7 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
-            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin))
+            builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin, s.wbAB, s.wbGM))
         }
 
         if (s.autoFocus) {
@@ -530,12 +567,26 @@ class Camera2Controller(
         )
     }
 
-    private fun kelvinToRggb(kelvin: Int): RggbChannelVector {
+    private fun kelvinToRggb(kelvin: Int, ab: Int, gm: Int): RggbChannelVector {
         val k = kelvin.coerceIn(2500, 9900)
+        // Warm-calibrated neutral balance for LYTIA-700C matching Sony A7C II at 5600K
         val t = (k - 5600f) / 2600f
-        val r = (1.92f + t * 0.56f).coerceIn(1.0f, 3.3f)
-        val b = (1.82f - t * 0.54f).coerceIn(1.0f, 3.3f)
-        return RggbChannelVector(r, 1.0f, 1.0f, b)
+        var r = (1.92f + t * 0.56f + ab * 0.025f).coerceIn(1.05f, 3.4f)
+        var g = (1.00f + (if (gm > 0) gm * 0.015f else 0f)).coerceIn(1.0f, 1.35f)
+        var b = (1.78f - t * 0.54f - ab * 0.025f).coerceIn(1.05f, 3.4f)
+        if (gm < 0) {
+            val lift = (-gm) * 0.018f
+            r = (r + lift).coerceAtMost(3.4f)
+            b = (b + lift).coerceAtMost(3.4f)
+        }
+        val minCh = minOf(r, g, b).coerceAtLeast(0.01f)
+        if (minCh < 1.0f) {
+            val scale = 1.0f / minCh
+            r *= scale
+            g *= scale
+            b *= scale
+        }
+        return RggbChannelVector(r, g, g, b)
     }
 
     private fun rggbToKelvin(gains: RggbChannelVector): Int {
@@ -543,7 +594,7 @@ class Camera2Controller(
         val r = gains.red / g
         val b = gains.blue / g
         val normDiff = (r - b) / (r + b).coerceAtLeast(0.1f)
-        val k = (5600f + (normDiff / 0.30f) * 2400f).toInt()
+        val k = (5600f + (normDiff / 0.30f) * 2600f).toInt()
         return ((k + 50) / 100 * 100).coerceIn(2500, 9900)
     }
 
