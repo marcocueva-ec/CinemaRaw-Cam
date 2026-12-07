@@ -313,6 +313,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         hideSystemBars()
         refreshDisplayRotation()
         loadSavedPrefs()
+        state.hardwareSupports10Bit = CinemaRecorder.detectHardware10BitSupport()
+        if (!state.hardwareSupports10Bit) {
+            state.prefer10Bit = false
+            activeExpBitTab10 = false
+        }
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         galleryDialog = GalleryDialog(
@@ -377,13 +382,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             },
             onBitDepthActual = { is10, warnMsg ->
                 runOnUiThread {
-                    if (!warnMsg.isNullOrBlank()) {
-                        Toast.makeText(this@MainActivity, warnMsg, Toast.LENGTH_LONG).show()
-                    }
-                    if (state.resFormat == ResFormat.EXPERIMENTAL) {
+                    if (!is10 && state.effective10Bit()) {
+                        state.hardwareSupports10Bit = false
+                        state.prefer10Bit = false
+                        activeExpBitTab10 = false
+                    } else if (state.resFormat == ResFormat.EXPERIMENTAL) {
                         state.prefer10Bit = is10
                     }
+                    if (!warnMsg.isNullOrBlank()) {
+                        Toast.makeText(this@MainActivity, warnMsg, Toast.LENGTH_SHORT).show()
+                    }
                     syncTopBarLabels()
+                    rebuildBitratePopover()
                 }
             }
         )
@@ -1595,10 +1605,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val fmtChanged = state.resFormat != activeResTab
                 state.resFormat = activeResTab
                 state.fps = fps
-                if (state.resFormat == ResFormat.EXPERIMENTAL && fps > 60) {
+                if (!state.hardwareSupports10Bit || (state.resFormat == ResFormat.EXPERIMENTAL && fps > 60)) {
                     state.prefer10Bit = false
+                    activeExpBitTab10 = false
                 } else if (state.resFormat != ResFormat.EXPERIMENTAL) {
                     state.prefer10Bit = true
+                    activeExpBitTab10 = true
                 }
                 if (state.lock180 && !state.autoExposure) state.shutterDenom = fps * 2
                 if (fmtChanged && isGlReady) {
@@ -1664,39 +1676,61 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         bitrateGridRow.removeAllViews()
 
         val isExp = (state.resFormat == ResFormat.EXPERIMENTAL)
-        if (!isExp) {
-            // Normal modes: 10-BIT DIRECT ONLY (no 8-bit option)
-            bitrateHeaderTv.text = "10-BIT HEVC DIRECTO"
-            bitrateTabsRow.visibility = View.GONE
-        } else {
-            bitrateHeaderTv.text = "MODO EXPERIMENTAL (FHD ${state.fps}fps)"
-            bitrateTabsRow.visibility = View.VISIBLE
-            val can10 = state.fps <= 60
-            if (!can10) activeExpBitTab10 = false
+        val hw10 = state.hardwareSupports10Bit
+        val can10 = hw10 && (!isExp || state.fps <= 60)
+        val can8 = !hw10 || isExp
 
-            val tab10 = makeHudBtn(if (can10) "10-BIT" else "10-BIT \uD83D\uDD12", activeExpBitTab10) {
-                if (!can10) {
-                    Toast.makeText(this, "120/240 fps requiere 8-BIT", Toast.LENGTH_SHORT).show()
+        if (!can10) {
+            state.prefer10Bit = false
+            activeExpBitTab10 = false
+        } else if (!can8) {
+            state.prefer10Bit = true
+            activeExpBitTab10 = true
+        }
+
+        bitrateHeaderTv.text = when {
+            !hw10 -> "8-BIT HEVC (10-BIT NO SOPORTADO POR HARDWARE)"
+            isExp -> "MODO EXPERIMENTAL (FHD ${state.fps}fps)"
+            else -> "10-BIT HEVC DIRECTO"
+        }
+        bitrateTabsRow.visibility = View.VISIBLE
+
+        val tab10 = makeHudBtn(if (can10) "10-BIT" else "10-BIT \uD83D\uDD12", state.effective10Bit()) {
+            if (!can10) {
+                val msg = if (!hw10) {
+                    "Este tel\u00E9fono solo soporta 8-BIT por hardware"
                 } else {
-                    activeExpBitTab10 = true
-                    state.prefer10Bit = true
-                    syncTopBarLabels()
-                    rebuildBitratePopover()
+                    "120/240 fps requiere 8-BIT"
                 }
-            }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                    rightMargin = dp(6)
-                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            } else {
+                activeExpBitTab10 = true
+                state.prefer10Bit = true
+                syncTopBarLabels()
+                rebuildBitratePopover()
             }
-            val tab8 = makeHudBtn("8-BIT", !activeExpBitTab10) {
+        }.apply {
+            if (!can10) alpha = 0.45f
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                rightMargin = dp(6)
+            }
+        }
+
+        val tab8 = makeHudBtn(if (can8) "8-BIT" else "8-BIT \uD83D\uDD12", !state.effective10Bit()) {
+            if (!can8) {
+                Toast.makeText(this, "8-BIT reservado para modo Experimental", Toast.LENGTH_SHORT).show()
+            } else {
                 activeExpBitTab10 = false
                 state.prefer10Bit = false
                 syncTopBarLabels()
                 rebuildBitratePopover()
             }
-            bitrateTabsRow.addView(tab10)
-            bitrateTabsRow.addView(tab8)
+        }.apply {
+            if (!can8) alpha = 0.45f
         }
+
+        bitrateTabsRow.addView(tab10)
+        bitrateTabsRow.addView(tab8)
 
         val maxSafe = state.maxAllowedBitrateMbps()
         for (mbps in bitrateOptions) {
@@ -1713,7 +1747,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     Toast.makeText(this, reason, Toast.LENGTH_SHORT).show()
                 } else {
                     state.bitrateMbps = mbps
-                    if (!isExp) state.prefer10Bit = true
+                    if (!isExp) state.prefer10Bit = state.hardwareSupports10Bit
                     savePrefs()
                     syncTopBarLabels()
                     closeAllFloatingPanels()

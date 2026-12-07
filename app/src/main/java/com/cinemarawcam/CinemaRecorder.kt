@@ -36,6 +36,32 @@ class CinemaRecorder(
     private val onDroppedFrames: (Int) -> Unit,
     private val onBitDepthActual: (Boolean, String?) -> Unit
 ) {
+    companion object {
+        fun detectHardware10BitSupport(): Boolean {
+            return try {
+                val list = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+                for (info in list) {
+                    if (!info.isEncoder) continue
+                    if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) continue
+                    val isSw = info.name.startsWith("c2.android.", true) || info.name.startsWith("OMX.google.", true)
+                    if (isSw) continue
+                    val caps = try { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC) } catch (_: Exception) { null }
+                    val pl = caps?.profileLevels ?: continue
+                    val has10 = pl.any {
+                        it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                            it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                    }
+                    if (has10) return true
+                }
+                false
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val finalizeExecutor = Executors.newSingleThreadExecutor()
 

@@ -127,13 +127,15 @@ data class CameraState(
     var focusNormalized: Float = 0.62f,
     var aeAfLocked: Boolean = false,
     var audioMuted: Boolean = false,
-    var audioGainDb: Int = 0
+    var audioGainDb: Int = 0,
+    var hardwareSupports10Bit: Boolean = true
 ) {
     fun effective10Bit(): Boolean {
+        if (!hardwareSupports10Bit) return false
         return if (resFormat == ResFormat.EXPERIMENTAL) {
             prefer10Bit && fps <= 60
         } else {
-            true
+            prefer10Bit
         }
     }
 
