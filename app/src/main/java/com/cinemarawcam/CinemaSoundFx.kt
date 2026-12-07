@@ -1,114 +1,226 @@
+
 package com.cinemarawcam
 
+
+
 import android.media.AudioAttributes
+
 import android.media.AudioFormat
+
 import android.media.AudioTrack
+
+import java.util.Random
+
 import java.util.concurrent.Executors
+
 import kotlin.math.PI
-import kotlin.math.cos
+
+import kotlin.math.exp
+
 import kotlin.math.sin
 
-/**
- * Crisp Sony Alpha/FX-inspired synthesized REC start & stop audio cues.
- */
-class CinemaSoundFx {
-    private val executor = Executors.newSingleThreadExecutor()
-    private val sampleRate = 44100
 
-    fun playRecStart(onFinished: (() -> Unit)? = null) {
-        // Ascending crisp double-beep + short acoustic decay tail before mic opens
-        playToneSequence(
-            segments = listOf(
-                ToneSegment(2637.0, 52, 0.30),
-                ToneSegment(0.0, 14, 0.0),
-                ToneSegment(3520.0, 70, 0.34)
-            ),
-            tailDelayMs = 95L,
-            onFinished = onFinished
-        )
+
+class CinemaSoundFx {
+
+    private val executor = Executors.newSingleThreadExecutor()
+
+    private val sampleRate = 48000
+
+
+
+    fun playRecStart(onComplete: () -> Unit) {
+
+        executor.execute {
+
+            playDryTone(1040.0, 68, 0.22f)
+
+            try { Thread.sleep(25) } catch (_: Exception) {}
+
+            onComplete()
+
+        }
+
     }
+
+
 
     fun playRecStop() {
-        // Descending crisp double-beep played AFTER mic & MP4 are closed
-        playToneSequence(
-            segments = listOf(
-                ToneSegment(3520.0, 52, 0.30),
-                ToneSegment(0.0, 14, 0.0),
-                ToneSegment(2349.0, 74, 0.34)
-            ),
-            tailDelayMs = 60L,
-            onFinished = null
-        )
+
+        executor.execute {
+
+            playDryTone(860.0, 46, 0.20f)
+
+            try { Thread.sleep(32) } catch (_: Exception) {}
+
+            playDryTone(860.0, 52, 0.20f)
+
+        }
+
     }
 
-    private data class ToneSegment(val freqHz: Double, val durationMs: Int, val volume: Double)
 
-    private fun playToneSequence(
-        segments: List<ToneSegment>,
-        tailDelayMs: Long,
-        onFinished: (() -> Unit)?
-    ) {
+
+    fun playAnalogShutter() {
+
         executor.execute {
-            var track: AudioTrack? = null
-            try {
-                val totalMs = segments.sumOf { it.durationMs }
-                val totalSamples = (sampleRate * totalMs) / 1000
-                if (totalSamples <= 0) return@execute
 
-                val pcm = ShortArray(totalSamples)
-                var offset = 0
-                for (seg in segments) {
-                    val count = ((sampleRate * seg.durationMs) / 1000).coerceAtMost(totalSamples - offset)
-                    if (seg.freqHz > 0.0 && count > 0) {
-                        val fadeSamples = (sampleRate * 6) / 1000
-                        for (i in 0 until count) {
-                            var env = 1.0
-                            if (i < fadeSamples) {
-                                env = 0.5 * (1.0 - cos(PI * i / fadeSamples))
-                            } else if (i > count - fadeSamples) {
-                                val rem = count - 1 - i
-                                env = 0.5 * (1.0 - cos(PI * rem / fadeSamples))
-                            }
-                            val angle = 2.0 * PI * seg.freqHz * i / sampleRate
-                            val wave = sin(angle) * 0.88 + sin(angle * 2.0) * 0.12
-                            val sample = (wave * env * seg.volume * Short.MAX_VALUE).toInt()
-                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                            pcm[offset + i] = sample.toShort()
-                        }
-                    }
-                    offset += count
+            try {
+
+                val totalMs = 75
+
+                val numSamples = (sampleRate * totalMs) / 1000
+
+                val pcm = ShortArray(numSamples)
+
+                val rng = Random(42L)
+
+                var lp1 = 0.0
+
+                var lp2 = 0.0
+
+
+
+                for (i in 0 until numSamples) {
+
+                    val t = i.toDouble() / sampleRate.toDouble()
+
+                    val white = rng.nextDouble() * 2.0 - 1.0
+
+                    lp1 = 0.72 * lp1 + 0.28 * white
+
+                    val hp = white - lp1
+
+
+
+                    // First curtain snap (0..18ms)
+
+                    val env1 = if (t < 0.018) exp(-t * 210.0) else 0.0
+
+                    // Camera body mechanical thud (0..24ms)
+
+                    val body = if (t < 0.024) sin(2.0 * PI * (165.0 - t * 3500.0) * t) * exp(-t * 140.0) * 0.55 else 0.0
+
+                    // Second curtain metallic latch (32..50ms)
+
+                    val t2 = t - 0.032
+
+                    val env2 = if (t2 in 0.0..0.018) exp(-t2 * 240.0) else 0.0
+
+                    // Subtle settle click (52..66ms)
+
+                    val t3 = t - 0.052
+
+                    lp2 = 0.82 * lp2 + 0.18 * white
+
+                    val env3 = if (t3 in 0.0..0.014) exp(-t3 * 260.0) * 0.25 else 0.0
+
+
+
+                    val sample = (hp * env1 * 0.85 + body + hp * env2 * 0.75 + lp2 * env3)
+
+                        .coerceIn(-1.0, 1.0)
+
+                    pcm[i] = (sample * Short.MAX_VALUE * 0.55).toInt().toShort()
+
                 }
 
-                val attrs = AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-                val format = AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build()
+                writePcm(pcm)
 
-                track = AudioTrack.Builder()
-                    .setAudioAttributes(attrs)
-                    .setAudioFormat(format)
-                    .setBufferSizeInBytes(pcm.size * 2)
-                    .setTransferMode(AudioTrack.MODE_STATIC)
-                    .build()
+            } catch (_: Exception) {}
 
-                track.write(pcm, 0, pcm.size)
-                track.play()
-                Thread.sleep(totalMs.toLong() + tailDelayMs)
-            } catch (_: Exception) {
-            } finally {
-                try { track?.stop() } catch (_: Exception) {}
-                try { track?.release() } catch (_: Exception) {}
-                onFinished?.invoke()
-            }
         }
+
     }
+
+
+
+    private fun playDryTone(freqHz: Double, durMs: Int, vol: Float) {
+
+        try {
+
+            val numSamples = (sampleRate * durMs) / 1000
+
+            val pcm = ShortArray(numSamples)
+
+            val fadeSamples = (sampleRate * 0.005).toInt().coerceAtLeast(1)
+
+            for (i in 0 until numSamples) {
+
+                val env = when {
+
+                    i < fadeSamples -> i.toFloat() / fadeSamples.toFloat()
+
+                    i > numSamples - fadeSamples -> (numSamples - i).toFloat() / fadeSamples.toFloat()
+
+                    else -> 1.0f
+
+                }
+
+                val s = sin(2.0 * PI * freqHz * i / sampleRate) * vol * env
+
+                pcm[i] = (s * Short.MAX_VALUE).toInt().toShort()
+
+            }
+
+            writePcm(pcm)
+
+        } catch (_: Exception) {}
+
+    }
+
+
+
+    private fun writePcm(pcm: ShortArray) {
+
+        val attrs = AudioAttributes.Builder()
+
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+
+            .build()
+
+        val fmt = AudioFormat.Builder()
+
+            .setSampleRate(sampleRate)
+
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+
+            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+
+            .build()
+
+        val track = AudioTrack.Builder()
+
+            .setAudioAttributes(attrs)
+
+            .setAudioFormat(fmt)
+
+            .setBufferSizeInBytes(pcm.size * 2)
+
+            .setTransferMode(AudioTrack.MODE_STATIC)
+
+            .build()
+
+        track.write(pcm, 0, pcm.size)
+
+        track.play()
+
+        val waitMs = ((pcm.size * 1000L) / sampleRate) + 15L
+
+        try { Thread.sleep(waitMs) } catch (_: Exception) {}
+
+        try { track.stop(); track.release() } catch (_: Exception) {}
+
+    }
+
+
 
     fun release() {
+
         executor.shutdownNow()
+
     }
+
 }
