@@ -1,5 +1,6 @@
 package com.cinemarawcam
 
+import android.graphics.Bitmap
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.opengl.EGL14
@@ -13,6 +14,7 @@ import android.opengl.GLES30
 import android.opengl.Matrix
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Process
 import android.view.Surface
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -20,8 +22,6 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.log2
-import kotlin.math.pow
 import kotlin.math.roundToInt
 
 class GlCinemaRenderer(
@@ -29,14 +29,13 @@ class GlCinemaRenderer(
     private val displayRotationProvider: () -> Int,
     private val histogramVisibleProvider: () -> Boolean,
     private val onHistogramReady: (IntArray) -> Unit,
-    private val onExposureEvReady: (Float) -> Unit,
     private val onViewportChanged: (Rect) -> Unit
 ) {
     companion object {
         private const val EGL_RECORDABLE_ANDROID = 0x3142
     }
 
-    private val glThread = HandlerThread("CinemaRawGL").apply { start() }
+    private val glThread = HandlerThread("CinemaRawGL", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
     private val glHandler = Handler(glThread.looper)
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
@@ -70,9 +69,8 @@ class GlCinemaRenderer(
     private val eglDimTmp = IntArray(1)
     private val isReleased = AtomicBoolean(false)
     private var frameCounter = 0
-    private var smoothedEv = 0f
-    private var evInitialized = false
     private var onFrameEncodedCallback: ((Long) -> Unit)? = null
+    @Volatile private var pendingStillCallback: ((Bitmap?) -> Unit)? = null
 
     private val histSampleW = 32
     private val histSampleH = 18
@@ -93,11 +91,17 @@ class GlCinemaRenderer(
     private var uTexMatrixLoc = -1
     private var uLogProfileLoc = -1
     private var uIsPreviewLoc = -1
-    private var uMonitorAssistLoc = -1
+    private var uLut709Loc = -1
     private var uFalseColorLoc = -1
     private var uZebrasLoc = -1
     private var uPeakingLoc = -1
+    private var uWbABLoc = -1
+    private var uWbGMLoc = -1
     private var uTexelSizeLoc = -1
+
+    fun requestStillCapture(callback: (Bitmap?) -> Unit) {
+        pendingStillCallback = callback
+    }
 
     fun initPreview(previewSurface: Surface, width: Int, height: Int, onReady: () -> Unit) {
         glHandler.post {
@@ -110,10 +114,12 @@ class GlCinemaRenderer(
                 uTexMatrixLoc = GLES30.glGetUniformLocation(program, "uTexMatrix")
                 uLogProfileLoc = GLES30.glGetUniformLocation(program, "uLogProfile")
                 uIsPreviewLoc = GLES30.glGetUniformLocation(program, "uIsPreview")
-                uMonitorAssistLoc = GLES30.glGetUniformLocation(program, "uMonitorAssist")
+                uLut709Loc = GLES30.glGetUniformLocation(program, "uLut709")
                 uFalseColorLoc = GLES30.glGetUniformLocation(program, "uFalseColor")
                 uZebrasLoc = GLES30.glGetUniformLocation(program, "uZebras")
                 uPeakingLoc = GLES30.glGetUniformLocation(program, "uPeaking")
+                uWbABLoc = GLES30.glGetUniformLocation(program, "uWbAB")
+                uWbGMLoc = GLES30.glGetUniformLocation(program, "uWbGM")
                 uTexelSizeLoc = GLES30.glGetUniformLocation(program, "uTexelSize")
 
                 val textures = IntArray(1)
@@ -351,9 +357,18 @@ class GlCinemaRenderer(
         val glBottom = previewHeight - vp.bottom
         GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
         drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
+
+        // Optional Still Capture (captures exact preview viewport cleanly without blocking normal frames)
+        val stillCb = pendingStillCallback
+        if (stillCb != null) {
+            pendingStillCallback = null
+            val bmp = readViewportBitmap(vp.left, glBottom, vp.width(), vp.height())
+            stillCb(bmp)
+        }
+
         EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
 
-        // PASS 2: Video Encoder Surface (rebased to 0ns so MP4 duration starts cleanly at 00:00)
+        // PASS 2: Video Encoder Surface (rebased to 0ns so MP4 starts cleanly at 00:00)
         val recordingNow = encoderEglSurface != EGL14.EGL_NO_SURFACE
         if (recordingNow) {
             val encDisplayDeg = if (displayDeg == 270) 270 else 90
@@ -378,11 +393,31 @@ class GlCinemaRenderer(
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
         }
 
-        // PASS 3: Ultra-lightweight 32x18 offscreen FBO metering (Histogram + EV Exposure Meter)
+        // PASS 3: Pause glReadPixels during REC so GPU keeps rock-solid 24fps with 0 dropped frames
         frameCounter++
-        val meterPeriod = if (recordingNow) 18 else 8
-        if (frameCounter % meterPeriod == 0) {
-            sampleMeteringFbo(state, previewTexMat)
+        if (!recordingNow && histogramVisibleProvider() && frameCounter % 10 == 0) {
+            sampleHistogramFbo(state, previewTexMat)
+        }
+    }
+
+    private fun readViewportBitmap(x: Int, y: Int, w: Int, h: Int): Bitmap? {
+        if (w <= 0 || h <= 0) return null
+        return try {
+            val buf = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            GLES30.glReadPixels(x, y, w, h, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, buf)
+            val flipped = ByteBuffer.allocateDirect(w * h * 4).order(ByteOrder.nativeOrder())
+            val row = ByteArray(w * 4)
+            for (r in 0 until h) {
+                buf.position((h - 1 - r) * w * 4)
+                buf.get(row)
+                flipped.put(row)
+            }
+            flipped.rewind()
+            Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+                copyPixelsFromBuffer(flipped)
+            }
+        } catch (_: Exception) {
+            null
         }
     }
 
@@ -394,10 +429,12 @@ class GlCinemaRenderer(
         GLES30.glUniformMatrix4fv(uTexMatrixLoc, 1, false, texMatrix, 0)
         GLES30.glUniform1i(uLogProfileLoc, state.colorProfile.shaderIndex)
         GLES30.glUniform1i(uIsPreviewLoc, isPreview)
-        GLES30.glUniform1i(uMonitorAssistLoc, state.monitorAssist.shaderIndex)
+        GLES30.glUniform1i(uLut709Loc, if (state.lut709) 1 else 0)
         GLES30.glUniform1i(uFalseColorLoc, if (state.falseColor) 1 else 0)
         GLES30.glUniform1i(uZebrasLoc, state.zebraMode)
-        GLES30.glUniform1i(uPeakingLoc, if (state.focusPeaking) 1 else 0)
+        GLES30.glUniform1i(uPeakingLoc, if (state.focusPeaking || state.mfPeakingAssist) 1 else 0)
+        GLES30.glUniform1f(uWbABLoc, state.wbAB.toFloat())
+        GLES30.glUniform1f(uWbGMLoc, state.wbGM.toFloat())
         GLES30.glUniform2f(uTexelSizeLoc, 1f / w.coerceAtLeast(1), 1f / h.coerceAtLeast(1))
 
         GLES30.glEnableVertexAttribArray(0)
@@ -409,7 +446,7 @@ class GlCinemaRenderer(
         GLES30.glDisableVertexAttribArray(1)
     }
 
-    private fun sampleMeteringFbo(state: CameraState, texMatrix: FloatArray) {
+    private fun sampleHistogramFbo(state: CameraState, texMatrix: FloatArray) {
         if (histFbo == 0) return
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, histFbo)
         GLES30.glViewport(0, 0, histSampleW, histSampleH)
@@ -418,54 +455,19 @@ class GlCinemaRenderer(
         GLES30.glReadPixels(0, 0, histSampleW, histSampleH, GLES30.GL_RGBA, GLES30.GL_UNSIGNED_BYTE, histBuffer)
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
 
-        val needHist = histogramVisibleProvider()
-        val bins = if (needHist) IntArray(64) else null
-        var weightedLumaSum = 0f
-        var totalWeight = 0f
-
+        val bins = IntArray(64)
         for (y in 0 until histSampleH) {
-            val cy = (y >= histSampleH / 4 && y < (histSampleH * 3) / 4)
             for (x in 0 until histSampleW) {
                 val base = (y * histSampleW + x) * 4
                 val r = histBuffer.get(base).toInt() and 0xFF
                 val g = histBuffer.get(base + 1).toInt() and 0xFF
                 val b = histBuffer.get(base + 2).toInt() and 0xFF
                 val luma = (0.2126f * r + 0.7152f * g + 0.0722f * b) / 255f
-                if (bins != null) {
-                    val idx = (luma * 63f).toInt().coerceIn(0, 63)
-                    bins[idx]++
-                }
-                val cx = (x >= histSampleW / 4 && x < (histSampleW * 3) / 4)
-                val w = if (cx && cy) 2.2f else 1.0f
-                weightedLumaSum += luma * w
-                totalWeight += w
+                val idx = (luma * 63f).toInt().coerceIn(0, 63)
+                bins[idx]++
             }
         }
-
-        if (bins != null) {
-            onHistogramReady(bins)
-        }
-
-        val avgLuma = (weightedLumaSum / totalWeight.coerceAtLeast(1f)).coerceIn(0.001f, 0.999f)
-        val rawEv = when (state.colorProfile) {
-            ColorProfile.S_LOG3 -> (avgLuma - 0.410f) / 0.0787f
-            ColorProfile.LOGC3 -> (avgLuma - 0.391f) / 0.0744f
-            ColorProfile.C_LOG2 -> (avgLuma - 0.398f) / 0.0727f
-            ColorProfile.MOTO_LOG -> (avgLuma - 0.410f) / 0.0768f
-            ColorProfile.APPLE_LOG_2 -> (avgLuma - 0.488f) / 0.0855f
-            ColorProfile.REC_709 -> {
-                val lin = avgLuma.pow(2.2f).coerceAtLeast(0.002f)
-                log2(lin / 0.18f)
-            }
-        }.coerceIn(-2.5f, 2.5f)
-
-        smoothedEv = if (!evInitialized) {
-            evInitialized = true
-            rawEv
-        } else {
-            smoothedEv * 0.65f + rawEv * 0.35f
-        }
-        onExposureEvReady(smoothedEv)
+        onHistogramReady(bins)
     }
 
     private fun setupEglIfNeeded() {

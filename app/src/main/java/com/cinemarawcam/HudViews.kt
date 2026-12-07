@@ -11,23 +11,18 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
-import android.graphics.Typeface
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.animation.DecelerateInterpolator
-import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 
-/**
- * Translucent Fujifilm-style real-time Luma Histogram with 41% IRE Log middle-grey marker.
- */
 class FujiHistogramView(context: Context) : View(context) {
     private var bins = IntArray(64)
     private val path = Path()
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(62, 18, 22, 28)
+        color = Color.argb(68, 12, 16, 22)
         style = Paint.Style.FILL
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -40,7 +35,7 @@ class FujiHistogramView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
     private val ire41Paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(120, 251, 191, 36)
+        color = Color.argb(135, 34, 211, 238)
         strokeWidth = 1.5f
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -83,178 +78,11 @@ class FujiHistogramView(context: Context) : View(context) {
 
         labelPaint.color = Color.argb(190, 255, 255, 255)
         canvas.drawText("LUMA", 8f, 18f, labelPaint)
-        labelPaint.color = Color.argb(220, 251, 191, 36)
+        labelPaint.color = Color.argb(230, 34, 211, 238)
         canvas.drawText("41%", w - 38f, 18f, labelPaint)
     }
 }
 
-/**
- * Cinema Metered Manual (MM) Exposure Meter displaying EV steps (0.0, +0.3, +0.5, -0.3, -0.5, etc.)
- * with live -2..0..+2 scale bar.
- */
-class ExposureMeterView(context: Context) : View(context) {
-    private val density = context.resources.displayMetrics.density
-    private val evSteps = floatArrayOf(
-        -2.0f, -1.7f, -1.5f, -1.3f, -1.0f, -0.7f, -0.5f, -0.3f,
-        0.0f,
-        0.3f, 0.5f, 0.7f, 1.0f, 1.3f, 1.5f, 1.7f, 2.0f
-    )
-    private var currentEv = 0f
-    private var snappedEv = 0f
-    private var clippedHigh = false
-    private var clippedLow = false
-
-    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(204, 10, 10, 13)
-        style = Paint.Style.FILL
-    }
-    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(46, 255, 255, 255)
-        style = Paint.Style.STROKE
-        strokeWidth = 1f * density
-    }
-    private val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(180, 161, 161, 170)
-        textSize = 9f * density
-        typeface = Typeface.MONOSPACE
-        isFakeBoldText = true
-    }
-    private val valuePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        textSize = 11.5f * density
-        typeface = Typeface.MONOSPACE
-        textAlign = Paint.Align.RIGHT
-        isFakeBoldText = true
-    }
-    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(110, 255, 255, 255)
-        strokeWidth = 1.4f * density
-    }
-    private val majorTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(185, 255, 255, 255)
-        strokeWidth = 1.6f * density
-    }
-    private val minorTickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(95, 255, 255, 255)
-        strokeWidth = 1f * density
-    }
-    private val scaleTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(165, 212, 212, 216)
-        textSize = 7.5f * density
-        typeface = Typeface.MONOSPACE
-        textAlign = Paint.Align.CENTER
-    }
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-    private val triPath = Path()
-
-    fun updateEv(rawEv: Float) {
-        clippedHigh = rawEv > 2.15f
-        clippedLow = rawEv < -2.15f
-        currentEv = rawEv.coerceIn(-2.0f, 2.0f)
-
-        var best = 0f
-        var bestDiff = Float.MAX_VALUE
-        for (step in evSteps) {
-            val d = abs(currentEv - step)
-            if (d < bestDiff) {
-                bestDiff = d
-                best = step
-            }
-        }
-        snappedEv = best
-        postInvalidate()
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val pad = 8f * density
-        val radius = 9f * density
-
-        val rect = RectF(0.5f * density, 0.5f * density, w - 0.5f * density, h - 0.5f * density)
-        canvas.drawRoundRect(rect, radius, radius, bgPaint)
-        canvas.drawRoundRect(rect, radius, radius, borderPaint)
-
-        val absEv = abs(snappedEv)
-        val accentColor = when {
-            absEv <= 0.31f -> Color.parseColor("#34D399") // Emerald balanced
-            absEv <= 1.35f -> Color.parseColor("#FBBF24") // Amber offset
-            else -> Color.parseColor("#F87171")           // Red clipping warning
-        }
-
-        // Top row: MM label + formatted EV value
-        val topBaseline = 15.5f * density
-        canvas.drawText("EV", pad, topBaseline, titlePaint)
-
-        val evText = when {
-            clippedHigh -> "+2.0+"
-            clippedLow -> "-2.0-"
-            absEv < 0.05f -> " 0.0"
-            snappedEv > 0f -> String.format(Locale.US, "+%.1f", snappedEv)
-            else -> String.format(Locale.US, "%.1f", snappedEv)
-        }
-        valuePaint.color = accentColor
-        canvas.drawText(evText, w - pad, topBaseline, valuePaint)
-
-        // Middle scale bar (-2 to +2)
-        val leftX = pad + 2f * density
-        val rightX = w - pad - 2f * density
-        val spanW = (rightX - leftX).coerceAtLeast(10f)
-        val centerX = leftX + spanW * 0.5f
-        val barY = h * 0.57f
-
-        // Base hairline
-        canvas.drawLine(leftX, barY, rightX, barY, trackPaint)
-
-        // Live fill bar from 0 to current EV
-        val norm = (currentEv + 2.0f) / 4.0f
-        val posX = leftX + spanW * norm
-        fillPaint.color = Color.argb(175, Color.red(accentColor), Color.green(accentColor), Color.blue(accentColor))
-        val fillHalfH = 2.6f * density
-        if (abs(posX - centerX) > 1f) {
-            val l = if (posX < centerX) posX else centerX
-            val r = if (posX < centerX) centerX else posX
-            canvas.drawRoundRect(RectF(l, barY - fillHalfH, r, barY + fillHalfH), 2f * density, 2f * density, fillPaint)
-        }
-
-        // Ticks: 13 ticks across -2..+2 (every 1/3 stop visually)
-        for (i in 0..12) {
-            val tx = leftX + (spanW * i) / 12f
-            val isMajor = (i % 3 == 0)
-            val tickH = if (i == 6) 5.5f * density else if (isMajor) 4.2f * density else 2.4f * density
-            canvas.drawLine(tx, barY - tickH, tx, barY + tickH, if (isMajor) majorTickPaint else minorTickPaint)
-        }
-
-        // Crisp indicator marker above the bar
-        needlePaint.color = accentColor
-        val triHalf = 3.5f * density
-        val triTop = barY - 9.5f * density
-        val triBot = barY - 4.2f * density
-        triPath.reset()
-        triPath.moveTo(posX, triBot)
-        triPath.lineTo(posX - triHalf, triTop)
-        triPath.lineTo(posX + triHalf, triTop)
-        triPath.close()
-        canvas.drawPath(triPath, needlePaint)
-
-        // Bottom scale labels (-2, -1, 0, +1, +2)
-        val lblY = h - 5f * density
-        canvas.drawText("-2", leftX, lblY, scaleTextPaint)
-        canvas.drawText("-1", leftX + spanW * 0.25f, lblY, scaleTextPaint)
-        canvas.drawText("0", centerX, lblY, scaleTextPaint)
-        canvas.drawText("+1", leftX + spanW * 0.75f, lblY, scaleTextPaint)
-        canvas.drawText("+2", rightX, lblY, scaleTextPaint)
-    }
-}
-
-/**
- * Cinema Touch-to-Focus Reticle with animated snap-in brackets & green lock feedback.
- */
 class FocusReticleView(context: Context) : View(context) {
     private val uiHandler = Handler(Looper.getMainLooper())
     private var fx = -1f
@@ -279,9 +107,7 @@ class FocusReticleView(context: Context) : View(context) {
         strokeWidth = 4.4f * density
         strokeCap = Paint.Cap.SQUARE
     }
-    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 10f * density
         textAlign = Paint.Align.CENTER
@@ -339,11 +165,7 @@ class FocusReticleView(context: Context) : View(context) {
         val baseHalf = 30f * density * animScale
         val cornerLen = 11f * density * animScale
         val a = (reticleAlpha * 255f).toInt().coerceIn(0, 255)
-        val mainColor = if (focusedLocked) {
-            Color.argb(a, 52, 211, 153)
-        } else {
-            Color.argb(a, 251, 191, 36)
-        }
+        val mainColor = if (focusedLocked) Color.argb(a, 52, 211, 153) else Color.argb(a, 34, 211, 238)
 
         bracketPaint.color = mainColor
         dotPaint.color = mainColor
@@ -373,9 +195,6 @@ class FocusReticleView(context: Context) : View(context) {
     }
 }
 
-/**
- * Reference guidelines overlay (3x3, 2.35:1, 2.39:1 REF NO CROP) strictly matched to active sensor viewport.
- */
 class ReferenceGridView(context: Context) : View(context) {
     private var gridMode: GridMode = GridMode.OFF
     private var viewportRect: Rect = Rect()
@@ -389,12 +208,12 @@ class ReferenceGridView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
     private val dashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(195, 245, 158, 11)
+        color = Color.argb(205, 34, 211, 238)
         strokeWidth = 2f
         pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
     }
     private val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 251, 191, 36)
+        color = Color.argb(230, 103, 232, 249)
         textSize = 22f
         isFakeBoldText = true
     }
@@ -420,28 +239,38 @@ class ReferenceGridView(context: Context) : View(context) {
         val vw = viewportRect.width().toFloat()
         val vh = viewportRect.height().toFloat()
 
-        if (gridMode == GridMode.THIRDS) {
-            canvas.drawLine(l + vw / 3f, t, l + vw / 3f, b, linePaint)
-            canvas.drawLine(l + (vw * 2f) / 3f, t, l + (vw * 2f) / 3f, b, linePaint)
-            canvas.drawLine(l, t + vh / 3f, r, t + vh / 3f, linePaint)
-            canvas.drawLine(l, t + (vh * 2f) / 3f, r, t + (vh * 2f) / 3f, linePaint)
-        } else {
-            val targetAspect = if (gridMode == GridMode.SCOPE_235) 2.35f else 2.39f
-            val activeH = vw / targetAspect
-            val barH = max(0f, (vh - activeH) / 2f)
-            canvas.drawRect(l, t, r, t + barH, maskPaint)
-            canvas.drawRect(l, b - barH, r, b, maskPaint)
-            canvas.drawLine(l, t + barH, r, t + barH, dashPaint)
-            canvas.drawLine(l, b - barH, r, b - barH, dashPaint)
-            val txt = if (gridMode == GridMode.SCOPE_235) "2.35:1 REF (NO CROP)" else "2.39:1 REF (NO CROP)"
-            canvas.drawText(txt, r - 230f, t + barH + 26f, badgePaint)
+        when (gridMode) {
+            GridMode.THIRDS -> {
+                canvas.drawLine(l + vw / 3f, t, l + vw / 3f, b, linePaint)
+                canvas.drawLine(l + (vw * 2f) / 3f, t, l + (vw * 2f) / 3f, b, linePaint)
+                canvas.drawLine(l, t + vh / 3f, r, t + vh / 3f, linePaint)
+                canvas.drawLine(l, t + (vh * 2f) / 3f, r, t + (vh * 2f) / 3f, linePaint)
+            }
+            GridMode.VERTICAL_916 -> {
+                val activeW = vh * (9f / 16f)
+                val sideW = max(0f, (vw - activeW) / 2f)
+                canvas.drawRect(l, t, l + sideW, b, maskPaint)
+                canvas.drawRect(r - sideW, t, r, b, maskPaint)
+                canvas.drawLine(l + sideW, t, l + sideW, b, dashPaint)
+                canvas.drawLine(r - sideW, t, r - sideW, b, dashPaint)
+                canvas.drawText("9:16 REF", l + sideW + 12f, t + 30f, badgePaint)
+            }
+            GridMode.SCOPE_235, GridMode.SCOPE_239 -> {
+                val targetAspect = if (gridMode == GridMode.SCOPE_235) 2.35f else 2.39f
+                val activeH = vw / targetAspect
+                val barH = max(0f, (vh - activeH) / 2f)
+                canvas.drawRect(l, t, r, t + barH, maskPaint)
+                canvas.drawRect(l, b - barH, r, b, maskPaint)
+                canvas.drawLine(l, t + barH, r, t + barH, dashPaint)
+                canvas.drawLine(l, b - barH, r, b - barH, dashPaint)
+                val txt = if (gridMode == GridMode.SCOPE_235) "2.35:1 REF" else "2.39:1 REF"
+                canvas.drawText(txt, r - 140f, t + barH + 26f, badgePaint)
+            }
+            GridMode.OFF -> {}
         }
     }
 }
 
-/**
- * Artificial Horizon Level (0 deg) turning emerald green when perfectly level.
- */
 class HorizonLevelView(context: Context) : View(context) {
     private var rollDeg = 0f
     private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -485,9 +314,6 @@ class HorizonLevelView(context: Context) : View(context) {
     }
 }
 
-/**
- * Horizontal Stereo VU Meter (L/R) with Peak Hold.
- */
 class HorizontalVuMeterView(context: Context) : View(context) {
     private var levelL = 0f
     private var levelR = 0f
@@ -524,7 +350,7 @@ class HorizontalVuMeterView(context: Context) : View(context) {
             intArrayOf(
                 Color.parseColor("#22C55E"),
                 Color.parseColor("#22C55E"),
-                Color.parseColor("#F59E0B"),
+                Color.parseColor("#06B6D4"),
                 Color.parseColor("#EF4444")
             ),
             floatArrayOf(0f, 0.65f, 0.84f, 1f),
@@ -537,7 +363,6 @@ class HorizontalVuMeterView(context: Context) : View(context) {
         val w = width.toFloat()
         val barLeft = 22f
         val barW = (w - barLeft - 4f).coerceAtLeast(10f)
-
         drawChannel(canvas, "L", 10f, barLeft, barW, levelL, peakL)
         drawChannel(canvas, "R", 30f, barLeft, barW, levelR, peakR)
     }

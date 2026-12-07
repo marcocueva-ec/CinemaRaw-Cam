@@ -26,7 +26,6 @@ import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
 import kotlin.math.pow
-import kotlin.math.roundToInt
 
 class Camera2Controller(
     context: Context,
@@ -159,9 +158,7 @@ class Camera2Controller(
         val separateUltra = sortedDesc.lastOrNull {
             it.cameraId != main.cameraId && it.focalMm < main.focalMm * 0.78f
         }?.copy(tag = "0.5x", sensorName = "ULTRAWIDE", zoomRatio = 1.0f)
-        if (separateUltra != null) {
-            return listOf(main, separateUltra)
-        }
+        if (separateUltra != null) return listOf(main, separateUltra)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             try {
@@ -178,22 +175,7 @@ class Camera2Controller(
                         }
                     }
                 }
-                if (bestPhys != null) {
-                    return listOf(main, bestPhys)
-                }
-            } catch (_: Exception) {}
-        }
-
-        for (probeId in listOf("2", "3", "4", "5")) {
-            if (candidates.any { it.cameraId == probeId }) continue
-            try {
-                val pChars = cameraManager.getCameraCharacteristics(probeId)
-                if (pChars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                val pFocal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-                val pAp = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 2.2f
-                if (pFocal < main.focalMm * 0.78f) {
-                    return listOf(main, LensInfo(probeId, "0.5x", pFocal, pAp, "ULTRAWIDE", 1.0f))
-                }
+                if (bestPhys != null) return listOf(main, bestPhys)
             } catch (_: Exception) {}
         }
 
@@ -284,11 +266,9 @@ class Camera2Controller(
                     ?: texSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
                     ?: pool.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
                         .maxByOrNull { it.width * it.height }
-                    ?: texSizes.filter { it.width <= 3840 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
-                        .maxByOrNull { it.width * it.height }
                     ?: Size(1920, 1080)
             }
-            ResFormat.FHD -> {
+            ResFormat.FHD, ResFormat.EXPERIMENTAL -> {
                 pool.firstOrNull { it.width == 1920 && it.height == 1080 }
                     ?: texSizes.firstOrNull { it.width == 1920 && it.height == 1080 }
                     ?: pool.filter { it.width <= 1920 && abs((it.width.toFloat() / it.height) - (16f / 9f)) < 0.02f }
@@ -372,22 +352,10 @@ class Camera2Controller(
         val u: Float
         val v: Float
         when (desiredAngle) {
-            180 -> {
-                u = 1f - normX.coerceIn(0f, 1f)
-                v = 1f - normY.coerceIn(0f, 1f)
-            }
-            90 -> {
-                u = normY.coerceIn(0f, 1f)
-                v = 1f - normX.coerceIn(0f, 1f)
-            }
-            270 -> {
-                u = 1f - normY.coerceIn(0f, 1f)
-                v = normX.coerceIn(0f, 1f)
-            }
-            else -> {
-                u = normX.coerceIn(0f, 1f)
-                v = normY.coerceIn(0f, 1f)
-            }
+            180 -> { u = 1f - normX.coerceIn(0f, 1f); v = 1f - normY.coerceIn(0f, 1f) }
+            90 -> { u = normY.coerceIn(0f, 1f); v = 1f - normX.coerceIn(0f, 1f) }
+            270 -> { u = 1f - normY.coerceIn(0f, 1f); v = normX.coerceIn(0f, 1f) }
+            else -> { u = normX.coerceIn(0f, 1f); v = normY.coerceIn(0f, 1f) }
         }
 
         val sensorAspect = sensorRect.width().toFloat() / sensorRect.height().coerceAtLeast(1).toFloat()
@@ -486,7 +454,6 @@ class Camera2Controller(
             }
         }
 
-        // Bypass ISP S-curve contrast in Log profiles so OpenGL receives clean Gamma 2.2 linearizable light
         val curve = flatGamma22Curve
         if (s.colorProfile != ColorProfile.REC_709 && curve != null) {
             builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
@@ -505,15 +472,7 @@ class Camera2Controller(
 
         if (s.autoExposure) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-            val compRange = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
-            val compStep = chars?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
-            if (compRange != null && compStep != null && compStep.toFloat() > 0f) {
-                val hwSteps = (s.autoEvBias / compStep.toFloat()).roundToInt()
-                    .coerceIn(compRange.lower, compRange.upper)
-                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, hwSteps)
-            } else {
-                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
-            }
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         } else {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             val isoRange = chars?.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
@@ -536,11 +495,11 @@ class Camera2Controller(
 
         if (s.autoWb) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked || s.aeAfLocked)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.aeAfLocked)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_HIGH_QUALITY)
         } else {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
-            builder.set(CaptureRequest.CONTROL_AWB_LOCK, s.wbLocked)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin))
         }
@@ -572,10 +531,10 @@ class Camera2Controller(
     }
 
     private fun kelvinToRggb(kelvin: Int): RggbChannelVector {
-        val k = kelvin.coerceIn(2800, 8000)
-        val t = (k - 5600f) / 2400f
-        val r = (1.85f + t * 0.55f).coerceIn(1.0f, 3.2f)
-        val b = (1.85f - t * 0.55f).coerceIn(1.0f, 3.2f)
+        val k = kelvin.coerceIn(2500, 9900)
+        val t = (k - 5600f) / 2600f
+        val r = (1.92f + t * 0.56f).coerceIn(1.0f, 3.3f)
+        val b = (1.82f - t * 0.54f).coerceIn(1.0f, 3.3f)
         return RggbChannelVector(r, 1.0f, 1.0f, b)
     }
 
@@ -585,7 +544,7 @@ class Camera2Controller(
         val b = gains.blue / g
         val normDiff = (r - b) / (r + b).coerceAtLeast(0.1f)
         val k = (5600f + (normDiff / 0.30f) * 2400f).toInt()
-        return ((k + 50) / 100 * 100).coerceIn(2800, 8000)
+        return ((k + 50) / 100 * 100).coerceIn(2500, 9900)
     }
 
     fun closeCamera() {

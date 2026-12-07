@@ -3,6 +3,7 @@ package com.cinemarawcam
 import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
@@ -16,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Size
 import android.view.Surface
@@ -38,6 +40,12 @@ class CinemaRecorder(
     private var muxer: MediaMuxer? = null
     private var pfd: ParcelFileDescriptor? = null
     private var outputUri: Uri? = null
+    private var activeExternalClipDirUri: Uri? = null
+    private var activeFileName: String = ""
+    private var activeSize: Size = Size(1920, 1080)
+    private var activeStateSnapshot: CameraState? = null
+    private var activeLensSnapshot: LensInfo? = null
+    private var recStartMs: Long = 0L
 
     private var videoDrainThread: Thread? = null
     private var audioLoopThread: Thread? = null
@@ -119,10 +127,64 @@ class CinemaRecorder(
         isMonitorAudioRunning.set(false)
     }
 
+    fun saveStillPng(bitmap: Bitmap, state: CameraState, fileName: String, onDone: (Boolean) -> Unit) {
+        thread(name = "StillPngWriter") {
+            var ok = false
+            try {
+                val treeStr = state.externalTreeUri
+                if (state.storageMode == StorageMode.EXTERNAL && !treeStr.isNullOrBlank()) {
+                    val treeUri = Uri.parse(treeStr)
+                    val dcimDir = ensureSafDir(treeUri, listOf("DCIM"))
+                    if (dcimDir != null) {
+                        val fileUri = DocumentsContract.createDocument(context.contentResolver, dcimDir, "image/png", fileName)
+                        if (fileUri != null) {
+                            context.contentResolver.openOutputStream(fileUri)?.use { out ->
+                                ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            }
+                        }
+                    }
+                }
+                if (!ok) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val relPath = "${Environment.DIRECTORY_DCIM}/CinemaRawCam/${ClipNaming.todayFolder()}"
+                        val values = ContentValues().apply {
+                            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                            put(MediaStore.Images.Media.RELATIVE_PATH, relPath)
+                            put(MediaStore.Images.Media.IS_PENDING, 1)
+                        }
+                        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        if (uri != null) {
+                            context.contentResolver.openOutputStream(uri)?.use { out ->
+                                ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            }
+                            val doneVals = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                            context.contentResolver.update(uri, doneVals, null, null)
+                        }
+                    } else {
+                        val dir = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
+                            "CinemaRawCam/${ClipNaming.todayFolder()}"
+                        ).apply { mkdirs() }
+                        File(dir, fileName).outputStream().use { out ->
+                            ok = bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+                ok = false
+            } finally {
+                try { bitmap.recycle() } catch (_: Exception) {}
+            }
+            onDone(ok)
+        }
+    }
+
     @SuppressLint("MissingPermission")
     fun startRecording(
         size: Size,
         state: CameraState,
+        lens: LensInfo,
         fileName: String
     ): Surface? {
         if (!isRecording.compareAndSet(false, true)) return null
@@ -137,6 +199,12 @@ class CinemaRecorder(
         firstAudioPtsUs = -1L
         lastAudioPtsUs = -1L
         videoSamplesWritten = 0
+        activeFileName = fileName
+        activeSize = size
+        activeStateSnapshot = state.copy()
+        activeLensSnapshot = lens
+        activeExternalClipDirUri = null
+        recStartMs = System.currentTimeMillis()
 
         var actual10Bit = state.prefer10Bit
         val vFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
@@ -177,20 +245,14 @@ class CinemaRecorder(
         aCodec.start()
         audioCodec = aCodec
 
-        muxer = createMediaMuxer(fileName)
+        muxer = createMediaMuxer(fileName, state)
         if (muxer == null) {
             stopRecording()
             return null
         }
 
-        videoDrainThread = thread(name = "VideoEncoderDrain") {
-            drainVideoEncoder(vCodec)
-        }
-
-        audioLoopThread = thread(name = "AudioEncoderLoop") {
-            recordAndEncodeAudio(aCodec, sampleRate, channels)
-        }
-
+        videoDrainThread = thread(name = "VideoEncoderDrain") { drainVideoEncoder(vCodec) }
+        audioLoopThread = thread(name = "AudioEncoderLoop") { recordAndEncodeAudio(aCodec, sampleRate, channels) }
         return inputSurface
     }
 
@@ -210,10 +272,7 @@ class CinemaRecorder(
     fun stopRecording(): Uri? {
         if (!isRecording.compareAndSet(true, false)) return null
 
-        // Signal video EOS first so VideoEncoderDrain flushes remaining frames cleanly
         try { videoCodec?.signalEndOfInputStream() } catch (_: Exception) {}
-
-        // Wait for both encoder threads to flush EOS and stop writing before closing muxer
         try { videoDrainThread?.join(1500) } catch (_: Exception) {}
         try { audioLoopThread?.join(1500) } catch (_: Exception) {}
         videoDrainThread = null
@@ -250,9 +309,31 @@ class CinemaRecorder(
         val savedUri = outputUri
         outputUri = null
 
+        val extDir = activeExternalClipDirUri
+        activeExternalClipDirUri = null
+
         if (savedUri != null) {
             if (muxerStoppedCleanly) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                if (extDir != null) {
+                    // Write Sony-style XML sidecar next to MP4 in PRIVATE/M4ROOT/CLIP/
+                    val snap = activeStateSnapshot
+                    val lens = activeLensSnapshot
+                    if (snap != null && lens != null) {
+                        val durSec = ((System.currentTimeMillis() - recStartMs) / 1000L).toInt().coerceAtLeast(1)
+                        val xmlName = ClipNaming.buildSonyXmlName(activeFileName)
+                        val xmlBody = ClipNaming.buildSonySidecarXml(
+                            activeFileName, snap, activeSize.width, activeSize.height, lens, durSec
+                        )
+                        thread(name = "SonyXmlWriter") {
+                            try {
+                                val xmlUri = DocumentsContract.createDocument(context.contentResolver, extDir, "text/xml", xmlName)
+                                if (xmlUri != null) {
+                                    context.contentResolver.openOutputStream(xmlUri)?.use { it.write(xmlBody.toByteArray(Charsets.UTF_8)) }
+                                }
+                            } catch (_: Exception) {}
+                        }
+                    }
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     try {
                         val values = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
                         context.contentResolver.update(savedUri, values, null, null)
@@ -260,7 +341,6 @@ class CinemaRecorder(
                 }
                 return savedUri
             } else {
-                // Remove incomplete/empty file so no corrupt clip remains in Gallery
                 try { context.contentResolver.delete(savedUri, null, null) } catch (_: Exception) {}
                 return null
             }
@@ -268,8 +348,65 @@ class CinemaRecorder(
         return null
     }
 
-    private fun createMediaMuxer(fileName: String): MediaMuxer? {
+    private fun ensureSafDir(treeUri: Uri, segments: List<String>): Uri? {
         return try {
+            val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            var currentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, rootDocId)
+            for (seg in segments) {
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(
+                    treeUri, DocumentsContract.getDocumentId(currentDocUri)
+                )
+                var foundDocId: String? = null
+                context.contentResolver.query(
+                    childrenUri,
+                    arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE),
+                    null, null, null
+                )?.use { c ->
+                    while (c.moveToNext()) {
+                        val name = c.getString(1)
+                        val mime = c.getString(2)
+                        if (name.equals(seg, ignoreCase = true) && mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            foundDocId = c.getString(0)
+                            break
+                        }
+                    }
+                }
+                currentDocUri = if (foundDocId != null) {
+                    DocumentsContract.buildDocumentUriUsingTree(treeUri, foundDocId)
+                } else {
+                    DocumentsContract.createDocument(
+                        context.contentResolver, currentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, seg
+                    ) ?: return null
+                }
+            }
+            currentDocUri
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun createMediaMuxer(fileName: String, state: CameraState): MediaMuxer? {
+        return try {
+            val treeStr = state.externalTreeUri
+            if (state.storageMode == StorageMode.EXTERNAL && !treeStr.isNullOrBlank()) {
+                val treeUri = Uri.parse(treeStr)
+                // Create standard Sony structure: DCIM/ and PRIVATE/M4ROOT/CLIP/
+                ensureSafDir(treeUri, listOf("DCIM"))
+                val clipDir = ensureSafDir(treeUri, listOf("PRIVATE", "M4ROOT", "CLIP"))
+                if (clipDir != null) {
+                    val fileUri = DocumentsContract.createDocument(context.contentResolver, clipDir, "video/mp4", fileName)
+                    if (fileUri != null) {
+                        val fd = context.contentResolver.openFileDescriptor(fileUri, "rw")
+                        if (fd != null) {
+                            outputUri = fileUri
+                            activeExternalClipDirUri = clipDir
+                            pfd = fd
+                            return MediaMuxer(fd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                        }
+                    }
+                }
+            }
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val relPath = "${Environment.DIRECTORY_DCIM}/CinemaRawCam/${ClipNaming.todayFolder()}"
                 val values = ContentValues().apply {
@@ -312,11 +449,7 @@ class CinemaRecorder(
                 if (System.currentTimeMillis() - stopRequestedAtMs > 1200L) break
             }
 
-            val outIdx = try {
-                codec.dequeueOutputBuffer(info, 10_000)
-            } catch (_: Exception) {
-                break
-            }
+            val outIdx = try { codec.dequeueOutputBuffer(info, 10_000) } catch (_: Exception) { break }
 
             if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 synchronized(muxerLock) {
@@ -336,16 +469,11 @@ class CinemaRecorder(
                     synchronized(muxerLock) {
                         if (muxerStarted && videoTrackIndex >= 0) {
                             if (!gotKeyFrame) {
-                                if (isKey || skippedNonKeyFrames >= 15) {
-                                    gotKeyFrame = true
-                                } else {
-                                    skippedNonKeyFrames++
-                                }
+                                if (isKey || skippedNonKeyFrames >= 15) gotKeyFrame = true
+                                else skippedNonKeyFrames++
                             }
                             if (gotKeyFrame) {
-                                if (firstVideoPtsUs < 0L) {
-                                    firstVideoPtsUs = info.presentationTimeUs
-                                }
+                                if (firstVideoPtsUs < 0L) firstVideoPtsUs = info.presentationTimeUs
                                 var relPtsUs = (info.presentationTimeUs - firstVideoPtsUs).coerceAtLeast(0L)
                                 if (lastVideoPtsUs >= 0L && relPtsUs <= lastVideoPtsUs) {
                                     relPtsUs = lastVideoPtsUs + (expectedFrameIntervalNs / 1000L).coerceAtLeast(1000L)
@@ -367,9 +495,7 @@ class CinemaRecorder(
                 try { codec.releaseOutputBuffer(outIdx, false) } catch (_: Exception) {}
                 if (isEos) break
             } else if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!recording && stopRequestedAtMs > 0L && System.currentTimeMillis() - stopRequestedAtMs > 400L) {
-                    break
-                }
+                if (!recording && stopRequestedAtMs > 0L && System.currentTimeMillis() - stopRequestedAtMs > 400L) break
             }
         }
     }
@@ -383,11 +509,7 @@ class CinemaRecorder(
         val rec = createAudioRecord(sampleRate, channelCfg, minBuf * 2) ?: return
         preferredDevice?.let { rec.preferredDevice = it }
         audioRecord = rec
-        try {
-            rec.startRecording()
-        } catch (_: Exception) {
-            return
-        }
+        try { rec.startRecording() } catch (_: Exception) { return }
 
         val pcmShorts = ShortArray(minBuf / 2)
         val info = MediaCodec.BufferInfo()
@@ -420,28 +542,22 @@ class CinemaRecorder(
                         }
                         val ptsUs = (totalSamples * 1_000_000L) / sampleRate
                         totalSamples += (shortsToWrite / channels)
-                        try {
-                            codec.queueInputBuffer(inIdx, 0, bytesToWrite, ptsUs, 0)
-                        } catch (_: Exception) {}
+                        try { codec.queueInputBuffer(inIdx, 0, bytesToWrite, ptsUs, 0) } catch (_: Exception) {}
                     }
                 }
             }
             drainAudioOutput(codec, info, writeInfo, timeoutUs = 0)
         }
 
-        // Stop mic capture and flush final AAC frames cleanly with EOS
         try { rec.stop() } catch (_: Exception) {}
         val eosInIdx = try { codec.dequeueInputBuffer(50_000) } catch (_: Exception) { -1 }
         if (eosInIdx >= 0) {
             val eosPtsUs = (totalSamples * 1_000_000L) / sampleRate
-            try {
-                codec.queueInputBuffer(eosInIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-            } catch (_: Exception) {}
+            try { codec.queueInputBuffer(eosInIdx, 0, 0, eosPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM) } catch (_: Exception) {}
         }
         val flushStart = System.currentTimeMillis()
         while (System.currentTimeMillis() - flushStart < 350L) {
-            val gotEos = drainAudioOutput(codec, info, writeInfo, timeoutUs = 10_000)
-            if (gotEos) break
+            if (drainAudioOutput(codec, info, writeInfo, timeoutUs = 10_000)) break
         }
     }
 
@@ -481,9 +597,7 @@ class CinemaRecorder(
                 if (outBuf != null && info.size > 0 && !isConfig) {
                     synchronized(muxerLock) {
                         if (muxerStarted && audioTrackIndex >= 0) {
-                            if (firstAudioPtsUs < 0L) {
-                                firstAudioPtsUs = info.presentationTimeUs
-                            }
+                            if (firstAudioPtsUs < 0L) firstAudioPtsUs = info.presentationTimeUs
                             var relPtsUs = (info.presentationTimeUs - firstAudioPtsUs).coerceAtLeast(0L)
                             if (lastAudioPtsUs >= 0L && relPtsUs <= lastAudioPtsUs) {
                                 relPtsUs = lastAudioPtsUs + 21_333L
@@ -493,9 +607,7 @@ class CinemaRecorder(
                             writeInfo.set(info.offset, info.size, relPtsUs, 0)
                             outBuf.position(info.offset)
                             outBuf.limit(info.offset + info.size)
-                            try {
-                                muxer?.writeSampleData(audioTrackIndex, outBuf, writeInfo)
-                            } catch (_: Exception) {}
+                            try { muxer?.writeSampleData(audioTrackIndex, outBuf, writeInfo) } catch (_: Exception) {}
                         }
                     }
                 }
@@ -511,11 +623,8 @@ class CinemaRecorder(
         if (!muxerStarted && videoTrackIndex >= 0 && audioTrackIndex >= 0) {
             m.start()
             muxerStarted = true
-            // Request an immediate IDR keyframe so the MP4 opens cleanly at frame 0
             try {
-                val params = Bundle().apply {
-                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                }
+                val params = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
                 videoCodec?.setParameters(params)
             } catch (_: Exception) {}
         }
