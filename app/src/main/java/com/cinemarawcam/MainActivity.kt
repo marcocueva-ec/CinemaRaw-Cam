@@ -1123,7 +1123,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
-            ).apply { setMargins(dp(8), 0, dp(76), dp(8)) }
+            ).apply { setMargins(dp(8), 0, dp(8), dp(8)) }
         }
 
         val histSlot = FrameLayout(this).apply {
@@ -1323,7 +1323,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.END or Gravity.CENTER_VERTICAL
-            ).apply { rightMargin = dp(8) }
+            ).apply { rightMargin = dp(8); bottomMargin = dp(18) }
         }
 
         btnAfMf = makeRightRailBtn("AF") {
@@ -2292,7 +2292,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 dp(270),
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.END
-            ).apply { rightMargin = dp(82); bottomMargin = dp(68) }
+            ).apply { rightMargin = dp(8); bottomMargin = dp(64) }
         }
         val audioHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
