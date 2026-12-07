@@ -207,6 +207,7 @@ class GlCinemaRenderer(
         val surfaceAttrs = intArrayOf(EGL14.EGL_NONE)
         previewEglSurface = EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, previewSurface, surfaceAttrs, 0)
         EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+        EGL14.eglSwapInterval(eglDisplay, 0)
         val realW = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_WIDTH)
         val realH = queryEglSurfaceDim(previewEglSurface, EGL14.EGL_HEIGHT)
         previewWidth = (if (realW > 0) realW else fallbackW).coerceAtLeast(1)
@@ -353,9 +354,11 @@ class GlCinemaRenderer(
         val vp = computeViewportRect(desiredAngle)
         notifyViewportIfChanged(vp)
 
-        // PASS 1: Video Encoder Surface FIRST so recording frames get top GPU priority (zero 22fps lag)
+        // PASS 1: Video Encoder Surface FIRST with frame-budget measurement
         val recordingNow = encoderEglSurface != EGL14.EGL_NO_SURFACE
+        var encElapsedMs = 0L
         if (recordingNow) {
+            val encStartNs = System.nanoTime()
             val encDisplayDeg = if (displayDeg == 270) 270 else 90
             val encDesiredAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
             val encTexMat = buildFinalTexMatrix(encDesiredAngle)
@@ -376,17 +379,22 @@ class GlCinemaRenderer(
             EGL14.eglSwapBuffers(eglDisplay, encoderEglSurface)
             onFrameEncodedCallback?.invoke(timestampNs)
             EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+            encElapsedMs = (System.nanoTime() - encStartNs) / 1_000_000L
         }
 
-        // PASS 2: Preview Surface
-        GLES30.glViewport(0, 0, previewWidth, previewHeight)
-        GLES30.glClearColor(0f, 0f, 0f, 1f)
-        GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+        // PASS 2: Preview Surface (if GPU is near frame budget during 4K REC, skip 1 preview frame to guarantee 0 DF)
+        val frameBudgetMs = (1000L / state.fps.coerceAtLeast(1)) - 14L
+        val skipPreviewToSaveFrame = recordingNow && encElapsedMs > frameBudgetMs && (frameCounter and 1) == 1
+        if (!skipPreviewToSaveFrame) {
+            GLES30.glViewport(0, 0, previewWidth, previewHeight)
+            GLES30.glClearColor(0f, 0f, 0f, 1f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
 
-        val glBottom = previewHeight - vp.bottom
-        GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
-        drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
-        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+            val glBottom = previewHeight - vp.bottom
+            GLES30.glViewport(vp.left, glBottom, vp.width(), vp.height())
+            drawQuad(state, isPreview = 1, vp.width(), vp.height(), previewTexMat)
+            EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+        }
 
         // PASS 3: Optional Still PNG capture (clean frame without HUD/overlays)
         val stillCb = pendingStillCallback

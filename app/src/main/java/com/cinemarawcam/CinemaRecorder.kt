@@ -19,10 +19,12 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import android.provider.MediaStore
 import android.util.Size
 import android.view.Surface
 import java.io.File
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
@@ -85,6 +87,7 @@ class CinemaRecorder(
 
     private val isRecording = AtomicBoolean(false)
     private val isMonitorAudioRunning = AtomicBoolean(false)
+    private val isMonitorHoldingMic = AtomicBoolean(false)
     private val muxerLock = Any()
 
     private var videoTrackIndex = -1
@@ -102,57 +105,54 @@ class CinemaRecorder(
     @Volatile var preferredDevice: AudioDeviceInfo? = null
 
     private var lastFrameNs = 0L
+    private var renderedFramesCount = 0
     private var expectedFrameIntervalNs = 41_666_667L
     private var droppedCount = 0
     private var lastVuReportMs = 0L
-
-    @Volatile private var monitorAudioRecord: AudioRecord? = null
 
     @SuppressLint("MissingPermission")
     fun startAudioMonitor() {
         if (!isMonitorAudioRunning.compareAndSet(false, true)) return
         thread(name = "AudioVuMonitor") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
             val sampleRate = 48000
             val channelCfg = AudioFormat.CHANNEL_IN_STEREO
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelCfg, AudioFormat.ENCODING_PCM_16BIT)
                 .coerceAtLeast(4096)
-            val rec = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.CAMCORDER,
-                    sampleRate,
-                    channelCfg,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    minBuf
-                )
-            } catch (_: Exception) {
-                isMonitorAudioRunning.set(false)
-                return@thread
-            }
-            preferredDevice?.let { rec.preferredDevice = it }
-            monitorAudioRecord = rec
-            try {
-                rec.startRecording()
-                val pcm = ShortArray(minBuf / 2)
-                while (isMonitorAudioRunning.get()) {
-                    if (isRecording.get()) {
-                        Thread.sleep(50)
-                        continue
-                    }
-                    preferredDevice?.let {
-                        if (rec.preferredDevice != it) rec.preferredDevice = it
-                    }
-                    val read = rec.read(pcm, 0, pcm.size)
-                    if (read > 0) {
-                        computeAndReportVu(pcm, read, channels = 2)
-                    }
+            val pcm = ShortArray(minBuf / 2)
+
+            while (isMonitorAudioRunning.get()) {
+                if (isRecording.get()) {
+                    try { Thread.sleep(60) } catch (_: Exception) {}
+                    continue
                 }
-            } catch (_: Exception) {
-            } finally {
-                try { rec.stop() } catch (_: Exception) {}
-                try { rec.release() } catch (_: Exception) {}
-                monitorAudioRecord = null
-                isMonitorAudioRunning.set(false)
+                val rec = createAudioRecord(sampleRate, channelCfg, minBuf)
+                if (rec == null) {
+                    try { Thread.sleep(250) } catch (_: Exception) {}
+                    continue
+                }
+                preferredDevice?.let { rec.preferredDevice = it }
+                isMonitorHoldingMic.set(true)
+                try {
+                    rec.startRecording()
+                    while (isMonitorAudioRunning.get() && !isRecording.get()) {
+                        preferredDevice?.let {
+                            if (rec.preferredDevice != it) rec.preferredDevice = it
+                        }
+                        val read = rec.read(pcm, 0, pcm.size)
+                        if (read > 0 && !isRecording.get()) {
+                            computeAndReportVu(pcm, read, channels = 2)
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try { rec.stop() } catch (_: Exception) {}
+                    try { rec.release() } catch (_: Exception) {}
+                    isMonitorHoldingMic.set(false)
+                }
             }
+            isMonitorHoldingMic.set(false)
+            isMonitorAudioRunning.set(false)
         }
     }
 
@@ -204,7 +204,8 @@ class CinemaRecorder(
             profile: Int,
             colorStd: Int?,
             colorTransfer: Int?,
-            colorRange: Int?
+            colorRange: Int?,
+            realtimeHints: Boolean
         ): MediaFormat {
             return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -212,15 +213,34 @@ class CinemaRecorder(
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PROFILE, profile)
+                if (realtimeHints) {
+                    setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority on Qualcomm Venus
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, fps.coerceAtLeast(30))
+                }
                 if (colorStd != null) setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStd)
                 if (colorTransfer != null) setInteger(MediaFormat.KEY_COLOR_TRANSFER, colorTransfer)
                 if (colorRange != null) setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
             }
         }
 
+        fun configure8BitSafe(codec: MediaCodec, safeBps: Int) {
+            try {
+                codec.reset()
+                codec.configure(
+                    makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null, realtimeHints = true),
+                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+            } catch (_: Exception) {
+                codec.reset()
+                codec.configure(
+                    makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null, realtimeHints = false),
+                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE
+                )
+            }
+        }
+
         if (want10Bit) {
             val candidatesToTry = if (hw10List.isNotEmpty()) hw10List else hwEncoders
-            var lastErr = ""
             for (cand in candidatesToTry) {
                 val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, cand.maxBitrateBps)
                 val profiles = buildList {
@@ -233,38 +253,29 @@ class CinemaRecorder(
                 val codec = try { MediaCodec.createByCodecName(cand.name) } catch (_: Exception) { continue }
                 val attempts = mutableListOf<MediaFormat>()
                 for (prof in profiles) {
-                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_HLG, MediaFormat.COLOR_RANGE_LIMITED))
-                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_RANGE_LIMITED))
-                    attempts.add(makeFmt(safeBps, prof, null, null, null))
-                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT709, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaFormat.COLOR_RANGE_LIMITED))
+                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_HLG, MediaFormat.COLOR_RANGE_LIMITED, true))
+                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_RANGE_LIMITED, true))
+                    attempts.add(makeFmt(safeBps, prof, null, null, null, true))
+                    attempts.add(makeFmt(safeBps, prof, null, null, null, false))
                 }
                 for (fmt in attempts) {
                     try {
                         codec.reset()
                         codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         return Triple(codec, true, null)
-                    } catch (e: Exception) {
-                        lastErr = e.javaClass.simpleName
-                    }
+                    } catch (_: Exception) {}
                 }
                 try { codec.release() } catch (_: Exception) {}
             }
 
-            // Fallback seguro a 8-bit informando si el hardware no expone Main10 o si rechazo el formato
             val fbCodec = if (primaryHw != null) {
                 MediaCodec.createByCodecName(primaryHw.name)
             } else {
                 MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
             }
             val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, primaryHw?.maxBitrateBps ?: 100_000_000)
-            val fbFmt = makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
-            fbCodec.configure(fbFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            val reason = if (hw10List.isEmpty()) {
-                "Hardware ${primaryHw?.name ?: "HEVC"} solo expone 8-bit en esta ROM (grabando 8-bit)"
-            } else {
-                "10-bit rechazado por ${primaryHw?.name} ($lastErr) · grabando 8-bit"
-            }
-            return Triple(fbCodec, false, reason)
+            configure8BitSafe(fbCodec, safeBps)
+            return Triple(fbCodec, false, null)
         } else {
             val codec = if (primaryHw != null) {
                 MediaCodec.createByCodecName(primaryHw.name)
@@ -272,11 +283,11 @@ class CinemaRecorder(
                 MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
             }
             val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, primaryHw?.maxBitrateBps ?: 100_000_000)
-            val fmt8 = makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
-            codec.configure(fmt8, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            configure8BitSafe(codec, safeBps)
             return Triple(codec, false, null)
         }
     }
+
     @SuppressLint("MissingPermission")
     fun startRecording(
         size: Size,
@@ -285,8 +296,17 @@ class CinemaRecorder(
         lens: LensInfo
     ): Surface? {
         if (!isRecording.compareAndSet(false, true)) return null
+
+        // Wait briefly for AudioVuMonitor to release the microphone cleanly (eliminates startup stall & early DF)
+        var waitedMs = 0
+        while (isMonitorHoldingMic.get() && waitedMs < 180) {
+            try { Thread.sleep(10) } catch (_: Exception) { break }
+            waitedMs += 10
+        }
+
         droppedCount = 0
         lastFrameNs = 0L
+        renderedFramesCount = 0
         expectedFrameIntervalNs = 1_000_000_000L / state.fps.coerceAtLeast(1).toLong()
         videoTrackIndex = -1
         audioTrackIndex = -1
@@ -338,10 +358,12 @@ class CinemaRecorder(
         }
 
         videoDrainThread = thread(name = "VideoEncoderDrain") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DISPLAY)
             drainVideoEncoder(vCodec)
         }
 
         audioLoopThread = thread(name = "AudioEncoderLoop") {
+            Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             recordAndEncodeAudio(aCodec, sampleRate, channels)
         }
 
@@ -350,7 +372,9 @@ class CinemaRecorder(
 
     fun onVideoFrameRendered(timestampNs: Long) {
         if (!isRecording.get()) return
-        if (lastFrameNs > 0L && timestampNs > lastFrameNs) {
+        renderedFramesCount++
+        // Ignore initial 6-frame encoder/muxer handshake warmup so real mid-clip drops stand out clearly
+        if (renderedFramesCount > 6 && lastFrameNs > 0L && timestampNs > lastFrameNs) {
             val deltaNs = timestampNs - lastFrameNs
             if (deltaNs > (expectedFrameIntervalNs * 1.85).toLong()) {
                 val lost = ((deltaNs / expectedFrameIntervalNs) - 1L).toInt().coerceAtLeast(1)
@@ -361,10 +385,6 @@ class CinemaRecorder(
         lastFrameNs = timestampNs
     }
 
-    /**
-     * Fast non-blocking stop: signals EOS immediately and flushes USB/SD + Sony XML sidecar
-     * completely in background so External Memory never freezes the UI.
-     */
     fun stopRecordingAsync(
         onFinalizing: () -> Unit,
         onFinished: (Uri?, Boolean, Boolean) -> Unit
@@ -508,7 +528,7 @@ class CinemaRecorder(
             }
 
             val outIdx = try {
-                codec.dequeueOutputBuffer(info, 10_000)
+                codec.dequeueOutputBuffer(info, 8_000)
             } catch (_: Exception) {
                 break
             }
@@ -606,13 +626,10 @@ class CinemaRecorder(
                     val inBuf = codec.getInputBuffer(inIdx)
                     if (inBuf != null) {
                         inBuf.clear()
+                        inBuf.order(ByteOrder.LITTLE_ENDIAN)
                         val bytesToWrite = (readShorts * 2).coerceAtMost(inBuf.capacity())
                         val shortsToWrite = bytesToWrite / 2
-                        for (i in 0 until shortsToWrite) {
-                            val s = pcmShorts[i].toInt()
-                            inBuf.put((s and 0xFF).toByte())
-                            inBuf.put(((s shr 8) and 0xFF).toByte())
-                        }
+                        inBuf.asShortBuffer().put(pcmShorts, 0, shortsToWrite)
                         val ptsUs = (totalSamples * 1_000_000L) / sampleRate
                         totalSamples += (shortsToWrite / channels)
                         try {
@@ -716,7 +733,8 @@ class CinemaRecorder(
 
     private fun computeAndReportVu(pcm: ShortArray, count: Int, channels: Int) {
         val now = System.currentTimeMillis()
-        if (now - lastVuReportMs < 55L) return
+        val intervalMs = if (isRecording.get()) 100L else 55L
+        if (now - lastVuReportMs < intervalMs) return
         lastVuReportMs = now
 
         if (audioMuted) {

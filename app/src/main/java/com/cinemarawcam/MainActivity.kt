@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val ss = totalSec % 60L
             val ff = ((elapsed % 1000L) * state.fps) / 1000L
             txtTimecode.text = String.format(Locale.US, "%02d:%02d:%02d:%02d", hh, mm, ss, ff)
-            mainHandler.postDelayed(this, 40)
+            mainHandler.postDelayed(this, 80)
         }
     }
 
@@ -1089,6 +1089,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         txtTimecode = TextView(this).apply {
             text = "00:00:00:00"
+            minWidth = dp(96)
             textSize = 14.5f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
