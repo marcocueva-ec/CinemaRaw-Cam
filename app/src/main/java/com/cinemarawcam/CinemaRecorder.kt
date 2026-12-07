@@ -134,34 +134,32 @@ class CinemaRecorder(
         isMonitorAudioRunning.set(false)
     }
 
-    private fun findBestHevcEncoder(want10Bit: Boolean): Pair<String?, Int> {
-        val list = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
-        var bestHwName: String? = null
-        var bestHwLevel = MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
-        var fallbackHwName: String? = null
+    private data class HevcCandidate(
+        val name: String,
+        val isHardware: Boolean,
+        val supportsMain10: Boolean,
+        val supportsHdr10: Boolean,
+        val supportsHdr10Plus: Boolean,
+        val maxBitrateBps: Int
+    )
 
+    private fun inspectHevcEncoders(): List<HevcCandidate> {
+        val list = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+        val out = mutableListOf<HevcCandidate>()
         for (info in list) {
             if (!info.isEncoder) continue
             if (!info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }) continue
             val isSw = info.name.startsWith("c2.android.", true) || info.name.startsWith("OMX.google.", true)
-            if (isSw) continue
-            if (fallbackHwName == null) fallbackHwName = info.name
-
             val caps = try { info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_HEVC) } catch (_: Exception) { null }
-            val pl = caps?.profileLevels ?: continue
-            if (want10Bit) {
-                val main10Levels = pl.filter { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
-                if (main10Levels.isNotEmpty()) {
-                    bestHwName = info.name
-                    bestHwLevel = main10Levels.maxOf { it.level }
-                    break
-                }
-            } else {
-                bestHwName = info.name
-                break
-            }
+            val pl = caps?.profileLevels ?: emptyArray()
+            val hasM10 = pl.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
+            val hasHdr10 = pl.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 }
+            val hasHdr10P = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                pl.any { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus }
+            val maxBr = caps?.videoCapabilities?.bitrateRange?.upper ?: 200_000_000
+            out.add(HevcCandidate(info.name, !isSw, hasM10, hasHdr10, hasHdr10P, maxBr))
         }
-        return (bestHwName ?: fallbackHwName) to bestHwLevel
+        return out
     }
 
     private fun configureHevcEncoder(
@@ -170,73 +168,89 @@ class CinemaRecorder(
         bitrateMbps: Int,
         want10Bit: Boolean
     ): Triple<MediaCodec, Boolean, String?> {
-        val (codecName, maxMain10Level) = findBestHevcEncoder(want10Bit)
-        val vCodec = if (codecName != null) {
-            MediaCodec.createByCodecName(codecName)
-        } else {
-            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
-        }
+        val encoders = inspectHevcEncoders()
+        val hwEncoders = encoders.filter { it.isHardware }
+        val hw10List = hwEncoders.filter { it.supportsMain10 || it.supportsHdr10 || it.supportsHdr10Plus }
+        val primaryHw = hw10List.firstOrNull() ?: hwEncoders.firstOrNull()
 
-        val targetLevel = if (size.width >= 3840) {
-            minOf(maxMain10Level, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51)
-        } else {
-            minOf(maxMain10Level, MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel41)
-        }
-
-        fun baseFormat(profile: Int, level: Int?, colorStd: Int?, colorTransfer: Int?): MediaFormat {
+        fun makeFmt(
+            bitrateBps: Int,
+            profile: Int,
+            colorStd: Int?,
+            colorTransfer: Int?,
+            colorRange: Int?
+        ): MediaFormat {
             return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, size.width, size.height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrateMbps * 1_000_000)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PROFILE, profile)
-                if (level != null && level > 0) setInteger(MediaFormat.KEY_LEVEL, level)
                 if (colorStd != null) setInteger(MediaFormat.KEY_COLOR_STANDARD, colorStd)
                 if (colorTransfer != null) setInteger(MediaFormat.KEY_COLOR_TRANSFER, colorTransfer)
-                setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                if (colorRange != null) setInteger(MediaFormat.KEY_COLOR_RANGE, colorRange)
             }
         }
 
         if (want10Bit) {
-            val attempts = listOf(
-                baseFormat(
-                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                    targetLevel,
-                    MediaFormat.COLOR_STANDARD_BT2020,
-                    MediaFormat.COLOR_TRANSFER_HLG
-                ),
-                baseFormat(
-                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                    targetLevel,
-                    MediaFormat.COLOR_STANDARD_BT709,
-                    MediaFormat.COLOR_TRANSFER_SDR_VIDEO
-                ),
-                baseFormat(
-                    MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10,
-                    targetLevel,
-                    null,
-                    null
-                )
-            )
-            for (fmt in attempts) {
-                try {
-                    vCodec.reset()
-                    vCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    return Triple(vCodec, true, null)
-                } catch (_: Exception) {}
+            val candidatesToTry = if (hw10List.isNotEmpty()) hw10List else hwEncoders
+            var lastErr = ""
+            for (cand in candidatesToTry) {
+                val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, cand.maxBitrateBps)
+                val profiles = buildList {
+                    if (cand.supportsMain10 || hw10List.isEmpty()) add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10)
+                    if (cand.supportsHdr10) add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10)
+                    if (cand.supportsHdr10Plus && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        add(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus)
+                    }
+                }
+                val codec = try { MediaCodec.createByCodecName(cand.name) } catch (_: Exception) { continue }
+                val attempts = mutableListOf<MediaFormat>()
+                for (prof in profiles) {
+                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_HLG, MediaFormat.COLOR_RANGE_LIMITED))
+                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT2020, MediaFormat.COLOR_TRANSFER_ST2084, MediaFormat.COLOR_RANGE_LIMITED))
+                    attempts.add(makeFmt(safeBps, prof, null, null, null))
+                    attempts.add(makeFmt(safeBps, prof, MediaFormat.COLOR_STANDARD_BT709, MediaFormat.COLOR_TRANSFER_SDR_VIDEO, MediaFormat.COLOR_RANGE_LIMITED))
+                }
+                for (fmt in attempts) {
+                    try {
+                        codec.reset()
+                        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        return Triple(codec, true, null)
+                    } catch (e: Exception) {
+                        lastErr = e.javaClass.simpleName
+                    }
+                }
+                try { codec.release() } catch (_: Exception) {}
             }
-            // Hardware ROM rejected Main10 on all attempts: safe fallback without crashing
-            val fbFmt = baseFormat(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
-            vCodec.reset()
-            vCodec.configure(fbFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return Triple(vCodec, false, "Chip/ROM bloque\u00F3 HEVC 10-bit (grabando en 8-bit seguro)")
+
+            // Fallback seguro a 8-bit informando si el hardware no expone Main10 o si rechazo el formato
+            val fbCodec = if (primaryHw != null) {
+                MediaCodec.createByCodecName(primaryHw.name)
+            } else {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            }
+            val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, primaryHw?.maxBitrateBps ?: 100_000_000)
+            val fbFmt = makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
+            fbCodec.configure(fbFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            val reason = if (hw10List.isEmpty()) {
+                "Hardware ${primaryHw?.name ?: "HEVC"} solo expone 8-bit en esta ROM (grabando 8-bit)"
+            } else {
+                "10-bit rechazado por ${primaryHw?.name} ($lastErr) · grabando 8-bit"
+            }
+            return Triple(fbCodec, false, reason)
         } else {
-            val fmt8 = baseFormat(MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
-            vCodec.configure(fmt8, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-            return Triple(vCodec, false, null)
+            val codec = if (primaryHw != null) {
+                MediaCodec.createByCodecName(primaryHw.name)
+            } else {
+                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC)
+            }
+            val safeBps = (bitrateMbps * 1_000_000).coerceIn(10_000_000, primaryHw?.maxBitrateBps ?: 100_000_000)
+            val fmt8 = makeFmt(safeBps, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain, null, null, null)
+            codec.configure(fmt8, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return Triple(codec, false, null)
         }
     }
-
     @SuppressLint("MissingPermission")
     fun startRecording(
         size: Size,

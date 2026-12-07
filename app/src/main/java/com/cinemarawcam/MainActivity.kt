@@ -227,7 +227,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val pct = (level * 100) / scale
             lastTempC = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 340) / 10
 
-            txtBattery.text = "BAT\n$pct%"
+            txtBattery.text = "BAT $pct%"
             txtBattery.setTextColor(
                 when {
                     pct <= 20 -> Color.parseColor("#F87171")
@@ -1035,13 +1035,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 syncTopBarLabels()
             }
         }
-        // STORAGE button directly to the RIGHT of 709!
-        btnStorage = makeTopHudBtn("INT \u25BE", false) {
+        // SAVE TO button (elongated) directly to the RIGHT of 709 + BATTERY right next to it
+        btnStorage = makeTopHudBtn("SAVE TO: INT \u25BE", false) {
             if (isRecording || isStartingRecording) return@makeTopHudBtn
             togglePopover("STORAGE", storagePopover) { rebuildStoragePopover() }
+        }.apply {
+            minimumWidth = dp(112)
+            setPadding(dp(10), dp(7), dp(10), dp(7))
         }
 
-        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnStorage).forEach {
+        txtBattery = TextView(this).apply {
+            text = "BAT 84%"
+            textSize = 10.5f
+            isSingleLine = true
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minimumHeight = dp(38)
+            setTextColor(Color.parseColor("#34D399"))
+            setPadding(dp(9), dp(7), dp(9), dp(7))
+            background = makeHudDrawable("#C80A0A0D", "#26FFFFFF", 8)
+        }
+
+        listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnStorage, txtBattery).forEach {
             it.isSingleLine = true
             topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
                 rightMargin = dp(4)
@@ -1052,18 +1068,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val telemetryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(7), dp(10), dp(7))
-            background = makeHudDrawable("#D80A0A0D", "#4422D3EE", 9)
-            layoutParams = LinearLayout.LayoutParams(dp(266), dp(44))
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            background = makeHudDrawable("#DC0A0A0D", "#5522D3EE", 9)
+            layoutParams = LinearLayout.LayoutParams(dp(316), dp(44))
         }
         txtRecDot = TextView(this).apply {
             text = "\u25CF "
-            textSize = 12f
+            textSize = 13.5f
             setTextColor(Color.parseColor("#52525B"))
         }
         txtTimecode = TextView(this).apply {
             text = "00:00:00:00"
-            textSize = 12.5f
+            textSize = 14.5f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
@@ -1071,22 +1087,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         txtStorageTemp = TextView(this).apply {
             text = " | 128GB | 34\u00B0C"
-            textSize = 10.5f
+            textSize = 12f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#D4D4D8"))
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#E4E4E7"))
         }
         txtDropFrames = TextView(this).apply {
             text = "0 DF"
-            textSize = 10.5f
+            textSize = 12f
             isSingleLine = true
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            setPadding(dp(7), dp(2), dp(7), dp(2))
             background = makeHudDrawable("#2410B981", "#6610B981", 5)
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
-                leftMargin = dp(6)
+                leftMargin = dp(7)
             }
         }
         telemetryPill.addView(txtRecDot)
@@ -1291,27 +1308,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         audioBar.addView(vuMeterView)
         audioBar.addView(btnAudioSrc)
 
-        // BATTERY badge between Microphone (audioBar) and STILL (bottom of right rail)
-        txtBattery = TextView(this).apply {
-            text = "BAT\n84%"
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            minimumWidth = dp(44)
-            minimumHeight = dp(50)
-            setTextColor(Color.parseColor("#34D399"))
-            setPadding(dp(6), dp(5), dp(6), dp(5))
-            background = makeHudDrawable("#D00A0A0D", "#33FFFFFF", 9)
-        }
-
         bottomDock.addView(histSlot)
         bottomDock.addView(makeSpacer(1f))
         bottomDock.addView(manualBar)
         bottomDock.addView(makeSpacer(1f))
         bottomDock.addView(audioBar)
-        bottomDock.addView(View(this).apply { layoutParams = LinearLayout.LayoutParams(dp(5), 1) })
-        bottomDock.addView(txtBattery)
         rootLayout.addView(bottomDock)
 
         // 6. RIGHT RAIL (AF, REC [locked position], AE/AF, Gallery, STILL)
@@ -2393,14 +2394,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 spd.isLimiting -> " \u26A0"
                 else -> " \u2713"
             }
-            btnStorage.text = "EXT$icon \u25BE"
+            btnStorage.text = "SAVE TO: EXT$icon \u25BE"
             if (spd?.isLimiting == true) {
                 setActiveAmberWarn(btnStorage, true)
             } else {
                 setActiveCyan(btnStorage, true)
             }
         } else {
-            btnStorage.text = "INT \u25BE"
+            btnStorage.text = "SAVE TO: INT \u25BE"
             setActiveCyan(btnStorage, false)
         }
 
