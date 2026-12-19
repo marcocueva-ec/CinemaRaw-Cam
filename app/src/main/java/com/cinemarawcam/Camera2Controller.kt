@@ -224,6 +224,7 @@ class Camera2Controller(
 
         val result = mutableListOf(main)
         val seenTags = mutableSetOf("1x")
+        var hasUltrawide = false
 
         val mainChars = try { cameraManager.getCameraCharacteristics(main.cameraId) } catch (_: Exception) { null }
         val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -323,6 +324,7 @@ class Camera2Controller(
                 val uwTag = formatZoomTag(uwRatio)
                 val uwPhys = physSpecs.minByOrNull { it.eq35mm }?.takeIf { it.eq35mm < main.eq35mm * 0.8f }
                 if (seenTags.add(uwTag)) {
+                    hasUltrawide = true
                     result.add(
                         LensInfo(
                             cameraId = main.cameraId,
@@ -343,7 +345,7 @@ class Camera2Controller(
             for (cand in topSpecs) {
                 if (cand.id == main.cameraId) continue
                 val ratio = (cand.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
-                if (ratio in 0.88f..1.25f) continue // Skip duplicate/depth/macro lenses matching 1x FOV
+                if (ratio in 0.88f..1.25f || (ratio < 0.85f && hasUltrawide)) continue // Skip duplicate/depth/macro lenses matching 1x FOV
                 val tag = formatZoomTag(ratio)
                 if (seenTags.add(tag)) {
                     val label = when {
@@ -371,7 +373,7 @@ class Camera2Controller(
             for (ps in physSpecs) {
                 if (result.any { it.cameraId == ps.id }) continue
                 val ratio = (ps.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
-                if (ratio in 0.88f..1.25f) continue
+                if (ratio in 0.88f..1.25f || (ratio < 0.85f && hasUltrawide)) continue
                 val tag = formatZoomTag(ratio)
                 if (seenTags.add(tag)) {
                     val label = if (ratio < 0.85f) "ULTRAWIDE" else "TELE $tag"
@@ -396,7 +398,7 @@ class Camera2Controller(
                 if (topSpecs.any { it.id == probeId } || result.any { it.cameraId == probeId }) continue
                 val ps = readLensSpec(probeId) ?: continue
                 val ratio = (ps.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
-                if (ratio in 0.88f..1.25f) continue
+                if (ratio in 0.88f..1.25f || (ratio < 0.85f && hasUltrawide)) continue
                 val tag = formatZoomTag(ratio)
                 if (seenTags.add(tag)) {
                     val label = if (ratio < 0.85f) "ULTRAWIDE" else "TELE $tag"

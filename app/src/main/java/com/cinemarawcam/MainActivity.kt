@@ -1229,7 +1229,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnLens = makeManualCell("LENS", "1x", true) {
             if (isRecording || isStartingRecording || !isGlReady) return@makeManualCell
-            togglePopover("LENS", lensPopover) { rebuildLensPopover() }
+            try {
+                val pop = ensureLensPopover()
+                togglePopover("LENS", pop) { rebuildLensPopover() }
+            } catch (t: Throwable) {
+                Toast.makeText(
+                    this@MainActivity,
+                    "Error LENS: ${t.javaClass.simpleName} - ${t.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
         txtIris = makeManualCell("IRIS", "f/1.88", false) {}
         btnIso = makeManualCell("ISO", "400", false) {
@@ -1522,6 +1531,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         buildStoragePopover()
         buildVerticalSliderAndSonyWb()
         buildAudioPopover()
+        buildLensPopover()
     }
 
     private fun buildToolsDrawer() {
@@ -2409,7 +2419,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rootLayout.addView(audioPopover)
     }
 
+    private fun ensureLensPopover(): LinearLayout {
+        if (!::lensPopover.isInitialized) {
+            buildLensPopover()
+        }
+        return lensPopover
+    }
+
     private fun buildLensPopover() {
+        if (::lensPopover.isInitialized) return
         lensPopover = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -2429,11 +2447,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun rebuildLensPopover() {
-        lensPopover.removeAllViews()
+        val pop = ensureLensPopover()
+        pop.removeAllViews()
         val prof = cameraController.deviceProfile
         val lenses = cameraController.availableLenses
 
-        lensPopover.addView(TextView(this).apply {
+        pop.addView(TextView(this).apply {
             text = "${prof.family.displayName} \u00B7 ${lenses.size} ${if (lenses.size == 1) "LENTE" else "LENTES"}"
             textSize = 9.5f
             typeface = Typeface.MONOSPACE
@@ -2455,15 +2474,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val apStr = String.format(Locale.US, "f/%.1f", lens.aperture)
             val resTag = if (lens.supports4K) "4K" else "FHD"
             val btn = makeHudBtn("${lens.tag}\n${lens.eq35mm}mm \u00B7 $apStr\n$resTag", active) {
-                val chosen = cameraController.selectLens(idx, state) { chosenSize, sensorOrient, onSurfaceReady ->
-                    glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
-                        onSurfaceReady(readySurf)
+                try {
+                    val chosen = cameraController.selectLens(idx, state) { chosenSize, sensorOrient, onSurfaceReady ->
+                        glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
+                            onSurfaceReady(readySurf)
+                        }
                     }
-                }
-                syncLensLabels()
-                closeAllFloatingPanels()
-                if (state.resFormat == ResFormat.UHD_4K && !chosen.supports4K) {
-                    showAsyncStatus("${chosen.tag}: m\u00E1x FHD en este sensor", "#FBBF24", autoHideMs = 2400L)
+                    syncLensLabels()
+                    closeAllFloatingPanels()
+                    if (state.resFormat == ResFormat.UHD_4K && !chosen.supports4K) {
+                        showAsyncStatus("${chosen.tag}: m\u00E1x FHD en este sensor", "#FBBF24", autoHideMs = 2400L)
+                    }
+                } catch (t: Throwable) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Error cambio lente: ${t.javaClass.simpleName} - ${t.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
                 }
             }.apply {
                 textSize = 10f
@@ -2481,7 +2508,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         hScroll.addView(row)
-        lensPopover.addView(hScroll)
+        pop.addView(hScroll)
     }
     // ================= UI STATE SYNC =================
     private fun syncAllLabels() {
