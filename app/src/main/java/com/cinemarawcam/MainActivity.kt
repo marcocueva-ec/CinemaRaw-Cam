@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.util.Size
+import android.content.res.Configuration
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -93,6 +96,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isStartingRecording = false
     private var isRecording = false
     private var isHudHidden = false
+    private var isPortraitLayout = false
     private var recStartMs = 0L
     private var clipCounter = 1
     private var stillCounter = 1
@@ -109,7 +113,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // Main containers
     private lateinit var rootLayout: FrameLayout
     private lateinit var topBar: LinearLayout
+    private lateinit var topLeft: LinearLayout
+    private lateinit var telemetryPill: LinearLayout
     private lateinit var bottomDock: LinearLayout
+    private lateinit var histSlot: FrameLayout
+    private lateinit var manualBar: LinearLayout
+    private lateinit var audioBar: LinearLayout
     private lateinit var rightWrap: LinearLayout
     private lateinit var recBorderView: View
     private lateinit var txtRecLogBanner: TextView
@@ -408,6 +417,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
 
         buildUi()
+        isPortraitLayout = (resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT)
+        applyOrientationLayout(isPortraitLayout)
         setContentView(rootLayout)
         scanAudioDevices()
         syncAllLabels()
@@ -631,39 +642,346 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     // ================= MINIMALIST HIDE HUD (REC STAYS IN EXACT SAME POSITION) =================
+    private fun detachView(v: View) {
+        (v.parent as? ViewGroup)?.removeView(v)
+    }
+
+    private fun applyOrientationLayout(portrait: Boolean) {
+        isPortraitLayout = portrait
+        closeAllFloatingPanels()
+
+        // Detach reusable controls safely before re-parenting
+        listOf(
+            topLeft, telemetryPill, btnResFps, btnBitrate, btnProfile, btnLut709, btnStorage, txtBattery,
+            histSlot, manualBar, audioBar,
+            btnHideHud, btnOis, btnTools, btnLens, txtIris, btnIso, btnShutter, btnLock180, btnWb, btnTint, btnAuto,
+            btnAfMf, btnRec, btnAeAf, galleryBtnFrame, btnStill,
+            btnShowHud, btnMiniTools, btnMiniShutter, btnMiniIso, btnMiniLvl
+        ).forEach { detachView(it) }
+
+        topBar.removeAllViews()
+        topLeft.removeAllViews()
+        manualBar.removeAllViews()
+        bottomDock.removeAllViews()
+        rightWrap.removeAllViews()
+        miniBottomBar.removeAllViews()
+
+        if (portrait) {
+            // ===== VERTICAL 9:16 LAYOUT =====
+            topBar.orientation = LinearLayout.VERTICAL
+            topBar.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply { setMargins(dp(10), dp(28), dp(10), 0) }
+
+            val topRow1 = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            telemetryPill.layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+            txtTimecode.textSize = 12.5f
+            txtStorageTemp.textSize = 10.5f
+            txtDropFrames.textSize = 10.5f
+            topRow1.addView(telemetryPill)
+            topRow1.addView(txtBattery, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)))
+
+            val topRow2Scroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6)
+                }
+            }
+            topLeft.orientation = LinearLayout.HORIZONTAL
+            topLeft.layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnStorage).forEach {
+                topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(5)
+                })
+            }
+            topRow2Scroll.addView(topLeft)
+
+            topBar.addView(topRow1)
+            topBar.addView(topRow2Scroll)
+
+            // Right rail hidden in portrait (controls move into bottom deck)
+            rightWrap.visibility = View.GONE
+
+            // Bottom deck: Floating LUMA + Audio | Row 1 Utilities | Row 2 Manual Bar | Row 3 Gallery + REC + STILL
+            bottomDock.orientation = LinearLayout.VERTICAL
+            bottomDock.gravity = Gravity.BOTTOM
+            bottomDock.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply { setMargins(dp(8), 0, dp(8), dp(12)) }
+
+            val widgetsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.BOTTOM
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(8)
+                }
+            }
+            widgetsRow.addView(histSlot)
+            widgetsRow.addView(makeSpacer(1f))
+            widgetsRow.addView(audioBar)
+
+            val utilRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+            }
+            listOf(btnHideHud, btnOis, btnTools, btnAfMf, btnAeAf).forEachIndexed { idx, v ->
+                utilRow.addView(v, LinearLayout.LayoutParams(0, dp(40), 1f).apply {
+                    if (idx < 4) rightMargin = dp(4)
+                })
+            }
+
+            val manualScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(10)
+                }
+            }
+            val pManual = listOf(btnLens, txtIris, btnIso, btnShutter, btnLock180, btnWb, btnTint, btnAuto)
+            pManual.forEachIndexed { idx, v ->
+                manualBar.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < pManual.lastIndex) rightMargin = dp(4)
+                })
+            }
+            manualScroll.addView(manualBar)
+
+            val captureRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            }
+            galleryBtnFrame.layoutParams = LinearLayout.LayoutParams(dp(54), dp(50))
+            btnRec.layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
+            btnStill.layoutParams = LinearLayout.LayoutParams(dp(64), dp(42))
+            captureRow.addView(galleryBtnFrame)
+            captureRow.addView(makeSpacer(1f))
+            captureRow.addView(btnRec)
+            captureRow.addView(makeSpacer(1f))
+            captureRow.addView(btnStill)
+
+            bottomDock.addView(widgetsRow)
+            bottomDock.addView(utilRow)
+            bottomDock.addView(manualScroll)
+            bottomDock.addView(captureRow)
+
+            // Minimal HIDE HUD bottom bar in portrait (Row: SHOW HUD, TOOLS, ISO, SHUTTER, LVL)
+            miniBottomBar.orientation = LinearLayout.VERTICAL
+            miniBottomBar.gravity = Gravity.CENTER_HORIZONTAL
+            miniBottomBar.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply { setMargins(dp(8), 0, dp(8), dp(12)) }
+        } else {
+            // ===== HORIZONTAL 16:9 LAYOUT (Original) =====
+            topBar.orientation = LinearLayout.HORIZONTAL
+            topBar.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP
+            ).apply { setMargins(dp(10), dp(8), dp(10), 0) }
+
+            topLeft.orientation = LinearLayout.HORIZONTAL
+            topLeft.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            listOf(btnResFps, btnBitrate, btnProfile, btnLut709, btnStorage, txtBattery).forEach {
+                topLeft.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    rightMargin = dp(4)
+                })
+            }
+            telemetryPill.layoutParams = LinearLayout.LayoutParams(dp(316), dp(44))
+            txtTimecode.textSize = 14.5f
+            txtStorageTemp.textSize = 12f
+            txtDropFrames.textSize = 12f
+            topBar.addView(topLeft)
+            topBar.addView(telemetryPill)
+
+            val hManual = listOf(btnHideHud, btnOis, btnTools, btnLens, txtIris, btnIso, btnShutter, btnLock180, btnWb, btnTint, btnAuto)
+            hManual.forEachIndexed { idx, v ->
+                manualBar.addView(v, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    if (idx < hManual.lastIndex) rightMargin = dp(2)
+                })
+            }
+
+            bottomDock.orientation = LinearLayout.HORIZONTAL
+            bottomDock.gravity = Gravity.BOTTOM or Gravity.CENTER_VERTICAL
+            bottomDock.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            ).apply { setMargins(dp(8), 0, dp(8), dp(8)) }
+            bottomDock.addView(histSlot)
+            bottomDock.addView(makeSpacer(1f))
+            bottomDock.addView(manualBar)
+            bottomDock.addView(makeSpacer(1f))
+            bottomDock.addView(audioBar)
+
+            rightWrap.visibility = View.VISIBLE
+            btnAfMf.layoutParams = LinearLayout.LayoutParams(dp(56), dp(36)).apply { bottomMargin = dp(5) }
+            btnRec.layoutParams = LinearLayout.LayoutParams(dp(66), dp(66)).apply { topMargin = dp(5); bottomMargin = dp(5) }
+            btnAeAf.layoutParams = LinearLayout.LayoutParams(dp(56), dp(36)).apply { topMargin = dp(5) }
+            galleryBtnFrame.layoutParams = LinearLayout.LayoutParams(dp(52), dp(46)).apply { topMargin = dp(5) }
+            btnStill.layoutParams = LinearLayout.LayoutParams(dp(56), dp(36)).apply { topMargin = dp(5) }
+            rightWrap.addView(btnAfMf)
+            rightWrap.addView(btnRec)
+            rightWrap.addView(btnAeAf)
+            rightWrap.addView(galleryBtnFrame)
+            rightWrap.addView(btnStill)
+
+            btnShowHud.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply { topMargin = dp(10); rightMargin = dp(12) }
+            rootLayout.addView(btnShowHud)
+
+            btnMiniTools.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START
+            ).apply { leftMargin = dp(48); bottomMargin = dp(12) }
+            rootLayout.addView(btnMiniTools)
+
+            miniBottomBar.orientation = LinearLayout.HORIZONTAL
+            miniBottomBar.gravity = Gravity.CENTER_VERTICAL
+            miniBottomBar.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(10) }
+            miniBottomBar.addView(btnMiniShutter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(4) })
+            miniBottomBar.addView(btnMiniIso, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(4) })
+            miniBottomBar.addView(btnMiniLvl)
+        }
+
+        setHudHidden(isHudHidden)
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isRecording || isStartingRecording) return
+        refreshDisplayRotation()
+        val nowPortrait = (newConfig.orientation == Configuration.ORIENTATION_PORTRAIT)
+        if (nowPortrait != isPortraitLayout) {
+            applyOrientationLayout(nowPortrait)
+        }
+    }
+
     private fun setHudHidden(hidden: Boolean) {
         isHudHidden = hidden
         closeAllFloatingPanels()
-        if (hidden) {
-            topBar.visibility = View.GONE
-            bottomDock.visibility = View.GONE
-            txtRecLogBanner.visibility = View.GONE
-            txtOgBadge.visibility = View.GONE
 
-            // Keep REC pixel-locked in exact same position by making siblings INVISIBLE
-            btnAfMf.visibility = View.INVISIBLE
-            btnAeAf.visibility = View.INVISIBLE
-            galleryBtnFrame.visibility = View.INVISIBLE
-            btnStill.visibility = View.INVISIBLE
+        if (isPortraitLayout) {
+            if (hidden) {
+                // Portrait HIDE HUD: solo timecode arriba, fila (SHOW HUD, TOOLS, ISO, SHUTTER, LVL) + REC centrado abajo
+                topBar.visibility = View.VISIBLE
+                if (topBar.childCount > 1) topBar.getChildAt(1).visibility = View.GONE
+                txtBattery.visibility = View.GONE
+                txtStorageTemp.visibility = View.GONE
+                txtDropFrames.visibility = View.GONE
+                telemetryPill.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34))
+                (telemetryPill.parent as? LinearLayout)?.gravity = Gravity.CENTER_HORIZONTAL
 
-            btnShowHud.visibility = View.VISIBLE
-            btnMiniTools.visibility = View.VISIBLE
-            miniBottomBar.visibility = View.VISIBLE
-            btnShowHud.bringToFront()
-            btnMiniTools.bringToFront()
-            miniBottomBar.bringToFront()
+                bottomDock.visibility = View.GONE
+                txtRecLogBanner.visibility = View.GONE
+                txtOgBadge.visibility = View.GONE
+
+                miniBottomBar.removeAllViews()
+                listOf(btnShowHud, btnMiniTools, btnMiniIso, btnMiniShutter, btnMiniLvl, btnRec).forEach { detachView(it) }
+
+                val rowBtns = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        bottomMargin = dp(10)
+                    }
+                }
+                btnShowHud.visibility = View.VISIBLE
+                btnMiniTools.visibility = View.VISIBLE
+                listOf(btnShowHud, btnMiniTools, btnMiniIso, btnMiniShutter, btnMiniLvl).forEachIndexed { idx, v ->
+                    rowBtns.addView(v, LinearLayout.LayoutParams(0, dp(42), 1f).apply {
+                        if (idx < 4) rightMargin = dp(4)
+                    })
+                }
+                val recHolder = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                }
+                btnRec.layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
+                recHolder.addView(btnRec)
+
+                miniBottomBar.addView(rowBtns)
+                miniBottomBar.addView(recHolder)
+                miniBottomBar.visibility = View.VISIBLE
+                miniBottomBar.bringToFront()
+            } else {
+                // Restore full Portrait HUD
+                miniBottomBar.visibility = View.GONE
+                miniBottomBar.removeAllViews()
+                btnShowHud.visibility = View.GONE
+                btnMiniTools.visibility = View.GONE
+
+                txtBattery.visibility = View.VISIBLE
+                txtStorageTemp.visibility = View.VISIBLE
+                txtDropFrames.visibility = View.VISIBLE
+                if (topBar.childCount > 1) topBar.getChildAt(1).visibility = View.VISIBLE
+                telemetryPill.layoutParams = LinearLayout.LayoutParams(0, dp(38), 1f).apply { rightMargin = dp(6) }
+                (telemetryPill.parent as? LinearLayout)?.gravity = Gravity.CENTER_VERTICAL
+
+                // Return btnRec to bottomDock captureRow if detached
+                if (bottomDock.childCount >= 4) {
+                    val capRow = bottomDock.getChildAt(3) as? LinearLayout
+                    if (capRow != null && btnRec.parent !== capRow) {
+                        detachView(btnRec)
+                        btnRec.layoutParams = LinearLayout.LayoutParams(dp(72), dp(72))
+                        capRow.addView(btnRec, 2.coerceAtMost(capRow.childCount))
+                    }
+                }
+                topBar.visibility = View.VISIBLE
+                bottomDock.visibility = View.VISIBLE
+                syncTopBarLabels()
+            }
         } else {
-            btnShowHud.visibility = View.GONE
-            btnMiniTools.visibility = View.GONE
-            miniBottomBar.visibility = View.GONE
+            if (hidden) {
+                topBar.visibility = View.GONE
+                bottomDock.visibility = View.GONE
+                txtRecLogBanner.visibility = View.GONE
+                txtOgBadge.visibility = View.GONE
 
-            topBar.visibility = View.VISIBLE
-            bottomDock.visibility = View.VISIBLE
-            btnAfMf.visibility = View.VISIBLE
-            btnAeAf.visibility = View.VISIBLE
-            galleryBtnFrame.visibility = View.VISIBLE
-            btnStill.visibility = View.VISIBLE
-            syncTopBarLabels()
+                btnAfMf.visibility = View.INVISIBLE
+                btnAeAf.visibility = View.INVISIBLE
+                galleryBtnFrame.visibility = View.INVISIBLE
+                btnStill.visibility = View.INVISIBLE
+
+                btnShowHud.visibility = View.VISIBLE
+                btnMiniTools.visibility = View.VISIBLE
+                miniBottomBar.visibility = View.VISIBLE
+                btnShowHud.bringToFront()
+                btnMiniTools.bringToFront()
+                miniBottomBar.bringToFront()
+            } else {
+                btnShowHud.visibility = View.GONE
+                btnMiniTools.visibility = View.GONE
+                miniBottomBar.visibility = View.GONE
+
+                topBar.visibility = View.VISIBLE
+                bottomDock.visibility = View.VISIBLE
+                btnAfMf.visibility = View.VISIBLE
+                btnAeAf.visibility = View.VISIBLE
+                galleryBtnFrame.visibility = View.VISIBLE
+                btnStill.visibility = View.VISIBLE
+                syncTopBarLabels()
+            }
         }
         syncToolsLabels()
         syncManualBarLabels()
@@ -694,15 +1012,36 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun lockCurrentOrientationForRec() {
+        refreshDisplayRotation()
+        requestedOrientation = when (cachedDisplayRotationDeg) {
+            0 -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            180 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+            270 -> ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        }
+    }
+
+    private fun unlockOrientationAfterRec() {
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    }
+
     private fun beginActualRecording() {
+        lockCurrentOrientationForRec()
+        val recDisplayDeg = cachedDisplayRotationDeg
+        val recIsPortrait = (recDisplayDeg == 0 || recDisplayDeg == 180)
+        val baseSize = cameraController.currentVideoSize
+        val targetSize = if (recIsPortrait) Size(baseSize.height, baseSize.width) else baseSize
+
         val fileName = ClipNaming.buildFileName(clipCounter, state.colorProfile, state.resFormat)
         val encSurface = recorder.startRecording(
-            cameraController.currentVideoSize,
+            targetSize,
             state,
             fileName,
             cameraController.activeLens()
         )
         if (encSurface == null) {
+            unlockOrientationAfterRec()
             Toast.makeText(this, "No se pudo iniciar la grabaci\u00F3n", Toast.LENGTH_SHORT).show()
             return
         }
@@ -713,8 +1052,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         txtRecDot.setTextColor(Color.parseColor("#EF4444"))
         glRenderer.attachEncoderSurface(
             encSurface,
-            cameraController.currentVideoSize.width,
-            cameraController.currentVideoSize.height
+            targetSize.width,
+            targetSize.height,
+            recDisplayDeg
         ) { tsNs ->
             recorder.onVideoFrameRendered(tsNs)
         }
@@ -727,6 +1067,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun stopRecordingSafely() {
         if (!isRecording) return
         isRecording = false
+        unlockOrientationAfterRec()
         mainHandler.removeCallbacks(timecodeTick)
         glRenderer.detachEncoderSurface()
         soundFx.playRecStop()
@@ -840,7 +1181,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER || !state.horizonLevel) return
         val ax = event.values[0]
         val ay = event.values[1]
-        val deg = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat() - 90f
+        val orientOffset = when (cachedDisplayRotationDeg) {
+            0 -> 0f
+            180 -> 180f
+            270 -> 90f
+            else -> -90f
+        }
+        val deg = Math.toDegrees(atan2(ax.toDouble(), ay.toDouble())).toFloat() + orientOffset
         val normalized = when {
             deg < -180f -> deg + 360f
             deg > 180f -> deg - 360f
@@ -1035,7 +1382,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ).apply { setMargins(dp(10), dp(8), dp(10), 0) }
         }
 
-        val topLeft = LinearLayout(this).apply {
+        topLeft = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1088,7 +1435,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         // Fixed-width, larger Telemetry Pill (REC Timecode + Storage/Temp + Drop Frames)
-        val telemetryPill = LinearLayout(this).apply {
+        telemetryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             setPadding(dp(11), dp(6), dp(11), dp(6))
@@ -1150,7 +1497,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ).apply { setMargins(dp(8), 0, dp(8), dp(8)) }
         }
 
-        val histSlot = FrameLayout(this).apply {
+        histSlot = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1200,7 +1547,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         histSlot.addView(histDrawer)
         histSlot.addView(histEdgeBtn)
 
-        val manualBar = LinearLayout(this).apply {
+        manualBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -1308,7 +1655,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         }
 
-        val audioBar = LinearLayout(this).apply {
+        audioBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(5), dp(4), dp(5), dp(4))

@@ -58,6 +58,7 @@ class GlCinemaRenderer(
     private var sensorOrientation = 90
     private var encoderWidth = 1920
     private var encoderHeight = 1080
+    @Volatile private var lockedEncoderDisplayDeg: Int? = null
     private var lastNotifiedViewport = Rect()
 
     private var encoderBaseTimestampNs = -1L
@@ -220,11 +221,12 @@ class GlCinemaRenderer(
         return eglDimTmp[0]
     }
 
-    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, onFrameSent: (Long) -> Unit) {
+    fun attachEncoderSurface(surface: Surface, width: Int, height: Int, lockedDisplayDeg: Int = 90, onFrameSent: (Long) -> Unit) {
         glHandler.post {
             detachEncoderSurfaceInternal()
             encoderWidth = width
             encoderHeight = height
+            lockedEncoderDisplayDeg = lockedDisplayDeg
             encoderBaseTimestampNs = -1L
             lastEncoderTimestampNs = -1L
             onFrameEncodedCallback = onFrameSent
@@ -260,6 +262,7 @@ class GlCinemaRenderer(
 
     private fun detachEncoderSurfaceInternal() {
         onFrameEncodedCallback = null
+        lockedEncoderDisplayDeg = null
         encoderBaseTimestampNs = -1L
         lastEncoderTimestampNs = -1L
         if (encoderEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -359,7 +362,7 @@ class GlCinemaRenderer(
         var encElapsedMs = 0L
         if (recordingNow) {
             val encStartNs = System.nanoTime()
-            val encDisplayDeg = if (displayDeg == 270) 270 else 90
+            val encDisplayDeg = lockedEncoderDisplayDeg ?: displayDeg
             val encDesiredAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
             val encTexMat = buildFinalTexMatrix(encDesiredAngle)
 
@@ -383,7 +386,7 @@ class GlCinemaRenderer(
         }
 
         // PASS 2: Preview Surface (during 4K >=30fps REC, halve preview rate so Adreno 710 locks 30fps encoder at 0 DF)
-        val isHeavy4k30 = recordingNow && encoderWidth >= 3840 && state.fps >= 30
+        val isHeavy4k30 = recordingNow && maxOf(encoderWidth, encoderHeight) >= 3840 && state.fps >= 30
         val frameBudgetMs = (1000L / state.fps.coerceAtLeast(1)) - 14L
         val skipPreviewToSaveFrame = (isHeavy4k30 && (frameCounter and 1) == 1) ||
             (recordingNow && encElapsedMs > frameBudgetMs && (frameCounter and 1) == 1)
@@ -402,10 +405,10 @@ class GlCinemaRenderer(
         val stillCb = pendingStillCallback
         if (stillCb != null) {
             pendingStillCallback = null
-            val encDisplayDeg = if (displayDeg == 270) 270 else 90
-            val stillAngle = ((sensorOrientation - encDisplayDeg) % 360 + 360) % 360
+            val stillAngle = ((sensorOrientation - displayDeg) % 360 + 360) % 360
             val stillTexMat = buildFinalTexMatrix(stillAngle)
-            val bmp = renderStillBitmap(state, stillTexMat)
+            val swapStill = (stillAngle == 90 || stillAngle == 270)
+            val bmp = renderStillBitmap(state, stillTexMat, swapStill)
             stillCb(bmp)
         }
 
@@ -416,10 +419,11 @@ class GlCinemaRenderer(
         }
     }
 
-    private fun renderStillBitmap(state: CameraState, texMatrix: FloatArray): Bitmap? {
-        val capW = sensorWidth.coerceAtMost(1920)
-        val capH = ((capW.toFloat() * sensorHeight.toFloat()) / sensorWidth.coerceAtLeast(1).toFloat())
-            .roundToInt().coerceAtLeast(2)
+    private fun renderStillBitmap(state: CameraState, texMatrix: FloatArray, swapDims: Boolean = false): Bitmap? {
+        val baseW = if (swapDims) sensorHeight else sensorWidth
+        val baseH = if (swapDims) sensorWidth else sensorHeight
+        val capW = if (baseW >= baseH) baseW.coerceAtMost(1920) else ((baseW.toFloat() * baseH.coerceAtMost(1920).toFloat()) / baseH.coerceAtLeast(1).toFloat()).roundToInt().coerceAtLeast(2)
+        val capH = if (baseW >= baseH) ((capW.toFloat() * baseH.toFloat()) / baseW.coerceAtLeast(1).toFloat()).roundToInt().coerceAtLeast(2) else baseH.coerceAtMost(1920)
 
         val texArr = IntArray(1)
         val fboArr = IntArray(1)
