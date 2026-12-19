@@ -37,6 +37,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -182,6 +183,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private lateinit var profilePopover: LinearLayout
     private lateinit var storagePopover: LinearLayout
+    private lateinit var lensPopover: LinearLayout
     private lateinit var storageSpeedTv: TextView
     private lateinit var storageLimitHintTv: TextView
     private lateinit var btnStorageInt: TextView
@@ -586,6 +588,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         bitratePopover.visibility = View.GONE
         profilePopover.visibility = View.GONE
         storagePopover.visibility = View.GONE
+        lensPopover.visibility = View.GONE
         audioPopover.visibility = View.GONE
         toolsDrawer.visibility = View.GONE
         vSliderPanel.visibility = View.GONE
@@ -1223,16 +1226,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnLens = makeManualCell("LENS", "1x", true) {
             if (isRecording || isStartingRecording || !isGlReady) return@makeManualCell
-            if (cameraController.availableLenses.size <= 1) {
-                Toast.makeText(this@MainActivity, "Solo 1 lente trasero disponible", Toast.LENGTH_SHORT).show()
-                return@makeManualCell
-            }
-            cameraController.switchLens(state) { chosenSize, sensorOrient, onSurfaceReady ->
-                glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
-                    onSurfaceReady(readySurf)
-                }
-            }
-            syncLensLabels()
+            togglePopover("LENS", lensPopover) { rebuildLensPopover() }
         }
         txtIris = makeManualCell("IRIS", "f/1.88", false) {}
         btnIso = makeManualCell("ISO", "400", false) {
@@ -2404,6 +2398,80 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rootLayout.addView(audioPopover)
     }
 
+    private fun buildLensPopover() {
+        lensPopover = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+            elevation = dp(36).toFloat()
+            translationZ = dp(36).toFloat()
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            background = makeHudDrawable("#F50A0A0D", "#8822D3EE", 12)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply { bottomMargin = dp(66) }
+        }
+        rootLayout.addView(lensPopover)
+    }
+
+    private fun rebuildLensPopover() {
+        lensPopover.removeAllViews()
+        val prof = cameraController.deviceProfile
+        val lenses = cameraController.availableLenses
+
+        lensPopover.addView(TextView(this).apply {
+            text = "${prof.family.displayName} \u00B7 ${lenses.size} ${if (lenses.size == 1) "LENTE" else "LENTES"}"
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#22D3EE"))
+            setPadding(dp(2), 0, dp(2), dp(6))
+        })
+
+        val hScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        lenses.forEachIndexed { idx, lens ->
+            val active = (idx == cameraController.activeLensIndex)
+            val apStr = String.format(Locale.US, "f/%.1f", lens.aperture)
+            val resTag = if (lens.supports4K) "4K" else "FHD"
+            val btn = makeHudBtn("${lens.tag}\n${lens.eq35mm}mm \u00B7 $apStr\n$resTag", active) {
+                val chosen = cameraController.selectLens(idx, state) { chosenSize, sensorOrient, onSurfaceReady ->
+                    glRenderer.configureCameraSurface(chosenSize.width, chosenSize.height, sensorOrient) { readySurf ->
+                        onSurfaceReady(readySurf)
+                    }
+                }
+                syncLensLabels()
+                closeAllFloatingPanels()
+                if (state.resFormat == ResFormat.UHD_4K && !chosen.supports4K) {
+                    showAsyncStatus("${chosen.tag}: m\u00E1x FHD en este sensor", "#FBBF24", autoHideMs = 2400L)
+                }
+            }.apply {
+                textSize = 10f
+                minimumWidth = dp(78)
+                minimumHeight = dp(56)
+                setPadding(dp(9), dp(6), dp(9), dp(6))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx < lenses.lastIndex) rightMargin = dp(6)
+                }
+            }
+            row.addView(btn)
+        }
+
+        hScroll.addView(row)
+        lensPopover.addView(hScroll)
+    }
     // ================= UI STATE SYNC =================
     private fun syncAllLabels() {
         syncTopBarLabels()

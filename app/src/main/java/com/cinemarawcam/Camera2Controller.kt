@@ -25,7 +25,9 @@ import android.util.Size
 import android.view.Surface
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.pow
+import kotlin.math.roundToInt
 
 class Camera2Controller(
     context: Context,
@@ -36,8 +38,9 @@ class Camera2Controller(
     private val bgHandler = Handler(bgThread.looper)
     private val sessionExecutor = Executors.newSingleThreadExecutor()
 
+    val deviceProfile: DeviceProfile = DeviceCapabilities.detect()
     val availableLenses: List<LensInfo> = discoverBackLenses()
-    var activeLensIndex: Int = 0
+    var activeLensIndex: Int = availableLenses.indexOfFirst { it.tag == "1x" }.coerceAtLeast(0)
         private set
 
     private var cameraDevice: CameraDevice? = null
@@ -116,105 +119,334 @@ class Camera2Controller(
         }
     }
 
+    private fun supportsVideo1080p(chars: CameraCharacteristics): Boolean {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val sizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return false
+        return sizes.any { it.width >= 1920 && it.height >= 1080 }
+    }
+
+    private fun supports4KVideo(chars: CameraCharacteristics): Boolean {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return false
+        val sizes = map.getOutputSizes(SurfaceTexture::class.java) ?: return false
+        return sizes.any { it.width >= 3840 && it.height >= 2160 }
+    }
+
+    private fun maxVideoFps(chars: CameraCharacteristics): Int {
+        return chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.maxOfOrNull { it.upper } ?: 30
+    }
+
+    private fun computeEq35mm(chars: CameraCharacteristics, focalMm: Float): Int {
+        val phys = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        if (phys != null && phys.width > 0.5f && phys.height > 0.5f) {
+            val diag = hypot(phys.width.toDouble(), phys.height.toDouble()).toFloat()
+            if (diag > 0.5f) {
+                return ((43.27f * focalMm) / diag).roundToInt().coerceIn(10, 400)
+            }
+        }
+        return (focalMm * 5.0f).roundToInt().coerceIn(12, 300)
+    }
+
+    private fun formatZoomTag(ratio: Float): String {
+        return when {
+            ratio < 0.58f -> "0.5x"
+            ratio < 0.85f -> "0.6x"
+            ratio < 1.35f -> "1x"
+            ratio < 2.45f -> "2x"
+            ratio < 3.8f -> "3x"
+            ratio < 6.8f -> "5x"
+            else -> "10x"
+        }
+    }
+
+    private fun zoomSortKey(tag: String): Float = when (tag) {
+        "0.5x" -> 0.5f
+        "0.6x" -> 0.6f
+        "1x" -> 1.0f
+        "2x" -> 2.0f
+        "3x" -> 3.0f
+        "5x" -> 5.0f
+        "10x" -> 10.0f
+        else -> 1.5f
+    }
+
+    private data class RawLensSpec(
+        val id: String,
+        val focalMm: Float,
+        val aperture: Float,
+        val eq35mm: Int,
+        val supports4K: Boolean,
+        val maxFps: Int
+    )
+
+    private fun readLensSpec(id: String): RawLensSpec? {
+        return try {
+            val chars = cameraManager.getCameraCharacteristics(id)
+            if (chars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) return null
+            if (!supportsVideo1080p(chars)) return null
+            val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
+            val aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.88f
+            val eq35 = computeEq35mm(chars, focal)
+            RawLensSpec(id, focal, aperture, eq35, supports4KVideo(chars), maxVideoFps(chars))
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun discoverBackLenses(): List<LensInfo> {
-        val candidates = mutableListOf<LensInfo>()
+        val topSpecs = mutableListOf<RawLensSpec>()
         try {
             for (id in cameraManager.cameraIdList) {
-                val chars = cameraManager.getCameraCharacteristics(id)
-                val facing = chars.get(CameraCharacteristics.LENS_FACING)
-                if (facing != CameraCharacteristics.LENS_FACING_BACK) continue
-                val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 4.8f
-                val aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 1.88f
-                candidates.add(LensInfo(id, "1x", focal, aperture, "LYTIA 700C", 1.0f))
+                readLensSpec(id)?.let { topSpecs.add(it) }
             }
         } catch (_: Exception) {}
 
-        if (candidates.isEmpty()) {
-            return listOf(LensInfo("0", "1x", 4.8f, 1.88f, "LYTIA 700C", 1.0f))
+        if (topSpecs.isEmpty()) {
+            return listOf(LensInfo("0", "1x", 4.8f, 1.88f, "WIDE 1x", 1.0f, 24, true, 30))
         }
 
-        val sortedDesc = candidates.sortedByDescending { it.focalMm }
-        val main = sortedDesc.first().copy(tag = "1x", sensorName = "LYTIA 700C", zoomRatio = 1.0f)
+        // Main back camera is camera "0" or the first back camera with wide focal (~22-28mm eq)
+        val mainSpec = topSpecs.firstOrNull { it.id == "0" }
+            ?: topSpecs.minByOrNull { abs(it.eq35mm - 24) }
+            ?: topSpecs.first()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val main = LensInfo(
+            cameraId = mainSpec.id,
+            tag = "1x",
+            focalMm = mainSpec.focalMm,
+            aperture = mainSpec.aperture,
+            sensorName = "WIDE 1x",
+            zoomRatio = 1.0f,
+            eq35mm = mainSpec.eq35mm,
+            supports4K = mainSpec.supports4K,
+            maxFps = mainSpec.maxFps
+        )
+
+        val result = mutableListOf(main)
+        val seenTags = mutableSetOf("1x")
+
+        val mainChars = try { cameraManager.getCameraCharacteristics(main.cameraId) } catch (_: Exception) { null }
+        val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            mainChars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        } else null
+
+        // Collect physical sub-camera specs from the logical main camera (Android 9+)
+        val physSpecs = mutableListOf<RawLensSpec>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mainChars != null) {
             try {
-                val mainChars = cameraManager.getCameraCharacteristics(main.cameraId)
-                val zoomRange = mainChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-                if (zoomRange != null && zoomRange.lower <= 0.85f) {
-                    val ultraRatio = zoomRange.lower.coerceAtLeast(0.5f)
-                    val ultra = LensInfo(
-                        cameraId = main.cameraId,
-                        tag = "0.5x",
-                        focalMm = main.focalMm * ultraRatio,
-                        aperture = 2.2f,
-                        sensorName = "ULTRAWIDE",
-                        zoomRatio = ultraRatio
-                    )
-                    return listOf(main, ultra)
-                }
-            } catch (_: Exception) {}
-        }
-
-        val separateUltra = sortedDesc.lastOrNull {
-            it.cameraId != main.cameraId && it.focalMm < main.focalMm * 0.78f
-        }?.copy(tag = "0.5x", sensorName = "ULTRAWIDE", zoomRatio = 1.0f)
-        if (separateUltra != null) {
-            return listOf(main, separateUltra)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                val mainChars = cameraManager.getCameraCharacteristics(main.cameraId)
-                var bestPhys: LensInfo? = null
                 for (physId in mainChars.physicalCameraIds) {
                     if (physId == main.cameraId) continue
-                    val pChars = cameraManager.getCameraCharacteristics(physId)
-                    val pFocal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-                    val pAp = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 2.2f
-                    if (pFocal < main.focalMm * 0.78f) {
-                        if (bestPhys == null || pFocal < bestPhys.focalMm) {
-                            bestPhys = LensInfo(physId, "0.5x", pFocal, pAp, "ULTRAWIDE", 1.0f)
-                        }
+                    readLensSpec(physId)?.let { physSpecs.add(it) }
+                }
+            } catch (_: Exception) {}
+        }
+
+        // 1. Samsung Ultra / Google Pixel: prefer seamless logical zoom stops backed by real physical specs
+        if (deviceProfile.preferLogicalZoomLenses && zoomRange != null) {
+            for (ps in physSpecs) {
+                val ratio = (ps.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
+                if (ratio < zoomRange.lower - 0.08f || ratio > zoomRange.upper + 0.1f) continue
+                val clampedZoom = ratio.coerceIn(zoomRange.lower, zoomRange.upper)
+                val tag = formatZoomTag(clampedZoom)
+                if (seenTags.add(tag)) {
+                    val name = when {
+                        clampedZoom < 0.85f -> "ULTRAWIDE"
+                        clampedZoom >= 7.0f -> "PERISCOPE $tag"
+                        else -> "TELE $tag"
+                    }
+                    result.add(
+                        LensInfo(
+                            cameraId = main.cameraId,
+                            tag = tag,
+                            focalMm = ps.focalMm,
+                            aperture = ps.aperture,
+                            sensorName = name,
+                            zoomRatio = clampedZoom,
+                            eq35mm = ps.eq35mm,
+                            supports4K = main.supports4K && ps.supports4K,
+                            maxFps = minOf(main.maxFps, ps.maxFps)
+                        )
+                    )
+                }
+            }
+
+            // Fallback logical stops if manufacturer hides physicalCameraIds (common on Samsung)
+            if (zoomRange.lower <= 0.85f) {
+                val uwRatio = zoomRange.lower.coerceAtLeast(0.5f)
+                val uwTag = formatZoomTag(uwRatio)
+                if (seenTags.add(uwTag)) {
+                    result.add(
+                        LensInfo(
+                            cameraId = main.cameraId,
+                            tag = uwTag,
+                            focalMm = main.focalMm * uwRatio,
+                            aperture = 2.2f,
+                            sensorName = "ULTRAWIDE",
+                            zoomRatio = uwRatio,
+                            eq35mm = (main.eq35mm * uwRatio).roundToInt().coerceAtLeast(11),
+                            supports4K = main.supports4K,
+                            maxFps = main.maxFps
+                        )
+                    )
+                }
+            }
+            val fallbackTele = if (deviceProfile.family == DeviceFamily.SAMSUNG_ULTRA) {
+                listOf(Triple(3.0f, 2.4f, "TELE 3x"), Triple(10.0f, 4.9f, "PERISCOPE 10x"))
+            } else {
+                listOf(Triple(2.0f, 2.0f, "TELE 2x"), Triple(5.0f, 2.8f, "TELE 5x"))
+            }
+            for ((ratio, ap, name) in fallbackTele) {
+                if (zoomRange.upper >= ratio) {
+                    val tTag = formatZoomTag(ratio)
+                    if (seenTags.add(tTag)) {
+                        result.add(
+                            LensInfo(
+                                cameraId = main.cameraId,
+                                tag = tTag,
+                                focalMm = main.focalMm * ratio,
+                                aperture = ap,
+                                sensorName = name,
+                                zoomRatio = ratio,
+                                eq35mm = (main.eq35mm * ratio).roundToInt(),
+                                supports4K = main.supports4K,
+                                maxFps = main.maxFps
+                            )
+                        )
                     }
                 }
-                if (bestPhys != null) {
-                    return listOf(main, bestPhys)
+            }
+        } else {
+            // 2. Motorola / Xiaomi / Standard Auto:
+            // First check if main camera exposes ultrawide cleanly via CONTROL_ZOOM_RATIO
+            if (zoomRange != null && zoomRange.lower <= 0.85f) {
+                val uwRatio = zoomRange.lower.coerceAtLeast(0.5f)
+                val uwTag = formatZoomTag(uwRatio)
+                val uwPhys = physSpecs.minByOrNull { it.eq35mm }?.takeIf { it.eq35mm < main.eq35mm * 0.8f }
+                if (seenTags.add(uwTag)) {
+                    result.add(
+                        LensInfo(
+                            cameraId = main.cameraId,
+                            tag = uwTag,
+                            focalMm = uwPhys?.focalMm ?: (main.focalMm * uwRatio),
+                            aperture = uwPhys?.aperture ?: 2.2f,
+                            sensorName = "ULTRAWIDE",
+                            zoomRatio = uwRatio,
+                            eq35mm = uwPhys?.eq35mm ?: (main.eq35mm * uwRatio).roundToInt().coerceAtLeast(11),
+                            supports4K = uwPhys?.supports4K ?: main.supports4K,
+                            maxFps = uwPhys?.maxFps ?: main.maxFps
+                        )
+                    )
                 }
-            } catch (_: Exception) {}
+            }
+
+            // Separate camera IDs from cameraIdList (Poco, Redmi, Xiaomi, Realme, OnePlus, etc.)
+            for (cand in topSpecs) {
+                if (cand.id == main.cameraId) continue
+                val ratio = (cand.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
+                if (ratio in 0.88f..1.25f) continue // Skip duplicate/depth/macro lenses matching 1x FOV
+                val tag = formatZoomTag(ratio)
+                if (seenTags.add(tag)) {
+                    val label = when {
+                        ratio < 0.85f -> "ULTRAWIDE"
+                        ratio >= 7.0f -> "PERISCOPE $tag"
+                        else -> "TELE $tag"
+                    }
+                    result.add(
+                        LensInfo(
+                            cameraId = cand.id,
+                            tag = tag,
+                            focalMm = cand.focalMm,
+                            aperture = cand.aperture,
+                            sensorName = label,
+                            zoomRatio = 1.0f,
+                            eq35mm = cand.eq35mm,
+                            supports4K = cand.supports4K,
+                            maxFps = cand.maxFps
+                        )
+                    )
+                }
+            }
+
+            // Physical sub-cameras not yet covered
+            for (ps in physSpecs) {
+                if (result.any { it.cameraId == ps.id }) continue
+                val ratio = (ps.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
+                if (ratio in 0.88f..1.25f) continue
+                val tag = formatZoomTag(ratio)
+                if (seenTags.add(tag)) {
+                    val label = if (ratio < 0.85f) "ULTRAWIDE" else "TELE $tag"
+                    result.add(
+                        LensInfo(
+                            cameraId = ps.id,
+                            tag = tag,
+                            focalMm = ps.focalMm,
+                            aperture = ps.aperture,
+                            sensorName = label,
+                            zoomRatio = 1.0f,
+                            eq35mm = ps.eq35mm,
+                            supports4K = ps.supports4K,
+                            maxFps = ps.maxFps
+                        )
+                    )
+                }
+            }
+
+            // Safe probe of hidden back camera IDs ("2".."6") used on some Xiaomi/Motorola ROMs
+            for (probeId in listOf("2", "3", "4", "5", "6")) {
+                if (topSpecs.any { it.id == probeId } || result.any { it.cameraId == probeId }) continue
+                val ps = readLensSpec(probeId) ?: continue
+                val ratio = (ps.eq35mm.toFloat() / mainSpec.eq35mm.coerceAtLeast(10).toFloat()).coerceIn(0.45f, 12.0f)
+                if (ratio in 0.88f..1.25f) continue
+                val tag = formatZoomTag(ratio)
+                if (seenTags.add(tag)) {
+                    val label = if (ratio < 0.85f) "ULTRAWIDE" else "TELE $tag"
+                    result.add(
+                        LensInfo(
+                            cameraId = ps.id,
+                            tag = tag,
+                            focalMm = ps.focalMm,
+                            aperture = ps.aperture,
+                            sensorName = label,
+                            zoomRatio = 1.0f,
+                            eq35mm = ps.eq35mm,
+                            supports4K = ps.supports4K,
+                            maxFps = ps.maxFps
+                        )
+                    )
+                }
+            }
         }
 
-        for (probeId in listOf("2", "3", "4", "5")) {
-            if (candidates.any { it.cameraId == probeId }) continue
-            try {
-                val pChars = cameraManager.getCameraCharacteristics(probeId)
-                if (pChars.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                val pFocal = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
-                val pAp = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: 2.2f
-                if (pFocal < main.focalMm * 0.78f) {
-                    return listOf(main, LensInfo(probeId, "0.5x", pFocal, pAp, "ULTRAWIDE", 1.0f))
-                }
-            } catch (_: Exception) {}
-        }
-
-        return listOf(main)
+        return result.sortedBy { zoomSortKey(it.tag) }
     }
 
     fun activeLens(): LensInfo = availableLenses[activeLensIndex.coerceIn(0, availableLenses.lastIndex)]
+
+    fun selectLens(
+        index: Int,
+        state: CameraState,
+        prepareSurface: (Size, Int, (Surface) -> Unit) -> Unit
+    ): LensInfo {
+        val targetIdx = index.coerceIn(0, availableLenses.lastIndex)
+        if (targetIdx == activeLensIndex && captureSession != null) return activeLens()
+        activeLensIndex = targetIdx
+        isTapFocused = false
+        tapFocusRegions = null
+        val next = activeLens()
+        if (next.cameraId == openedCameraId && captureSession != null) {
+            updateRepeatingRequest(state)
+        } else {
+            openCamera(state, prepareSurface)
+        }
+        return activeLens()
+    }
 
     fun switchLens(
         state: CameraState,
         prepareSurface: (Size, Int, (Surface) -> Unit) -> Unit
     ): LensInfo {
         if (availableLenses.size > 1) {
-            activeLensIndex = (activeLensIndex + 1) % availableLenses.size
-            isTapFocused = false
-            tapFocusRegions = null
-            val next = activeLens()
-            if (next.cameraId == openedCameraId && captureSession != null) {
-                updateRepeatingRequest(state)
-            } else {
-                openCamera(state, prepareSurface)
-            }
+            return selectLens((activeLensIndex + 1) % availableLenses.size, state, prepareSurface)
         }
         return activeLens()
     }
@@ -256,8 +488,9 @@ class Camera2Controller(
                                 camera.close()
                                 cameraDevice = null
                                 openedCameraId = null
-                                if (activeLensIndex != 0) {
-                                    activeLensIndex = 0
+                                val mainIdx = availableLenses.indexOfFirst { it.tag == "1x" }.coerceAtLeast(0)
+                                if (activeLensIndex != mainIdx) {
+                                    activeLensIndex = mainIdx
                                     openCamera(state, prepareSurface)
                                 }
                             }
@@ -370,6 +603,11 @@ class Camera2Controller(
         val builder = previewBuilder ?: return
         val chars = activeCharacteristics ?: return
         val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        if (!afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            onFocusComplete(true)
+            return
+        }
 
         val desiredAngle = ((sensorOrientation - displayRotationDeg) % 360 + 360) % 360
         val u: Float
@@ -394,7 +632,7 @@ class Camera2Controller(
         }
 
         val sensorAspect = sensorRect.width().toFloat() / sensorRect.height().coerceAtLeast(1).toFloat()
-        val streamAspect = currentVideoSize.width.toFloat() / currentVideoSize.height.coerceAtLeast(1).toFloat()
+        val streamAspect = currentVideoSize.width.toFloat() / currentVideoSize.height().coerceAtLeast(1).toFloat()
         val visibleRect = if (streamAspect > sensorAspect) {
             val visH = (sensorRect.width() / streamAspect).toInt().coerceIn(2, sensorRect.height())
             val top = sensorRect.top + (sensorRect.height() - visH) / 2
@@ -491,25 +729,46 @@ class Camera2Controller(
             }
         }
 
+        // Bypass ISP S-curve contrast in Log profiles (with Xiaomi secondary lens quirk protection)
         val curve = flatGamma22Curve
-        if (s.colorProfile != ColorProfile.REC_709 && curve != null) {
+        val skipTonemapQuirk = deviceProfile.avoidTonemapBypassOnSecondary && activeLens().tag != "1x"
+        if (s.colorProfile != ColorProfile.REC_709 && curve != null && !skipTonemapQuirk) {
             builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_CONTRAST_CURVE)
             builder.set(CaptureRequest.TONEMAP_CURVE, curve)
         } else {
-            builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+            val tmModes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+            if (tmModes == null || tmModes.contains(CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+            }
         }
 
-        builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
-        builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
-        builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
+        // Only disable ISP sharpening/NR/hot-pixel if the active lens HAL declares support
+        val edgeModes = chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        if (edgeModes == null || edgeModes.contains(CaptureRequest.EDGE_MODE_OFF)) {
+            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+        }
+        val nrModes = chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        if (nrModes == null || nrModes.contains(CaptureRequest.NOISE_REDUCTION_MODE_OFF)) {
+            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_OFF)
+        }
+        val hpModes = chars?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES)
+        if (hpModes == null || hpModes.contains(CaptureRequest.HOT_PIXEL_MODE_OFF)) {
+            builder.set(CaptureRequest.HOT_PIXEL_MODE, CaptureRequest.HOT_PIXEL_MODE_OFF)
+        }
 
         builder.set(CaptureRequest.CONTROL_CAPTURE_INTENT, CaptureRequest.CONTROL_CAPTURE_INTENT_VIDEO_RECORD)
         builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-        builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+        val sceneModes = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES)
+        if (sceneModes == null || sceneModes.contains(CaptureRequest.CONTROL_SCENE_MODE_DISABLED)) {
+            builder.set(CaptureRequest.CONTROL_SCENE_MODE, CaptureRequest.CONTROL_SCENE_MODE_DISABLED)
+        }
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, resolveFpsRange(chars, s.fps))
         builder.set(CaptureRequest.CONTROL_AE_LOCK, s.aeAfLocked)
 
-        if (s.autoExposure) {
+        val aeModes = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES)
+        val canManualAe = aeModes == null || aeModes.contains(CaptureRequest.CONTROL_AE_MODE_OFF)
+
+        if (s.autoExposure || !canManualAe) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, 0)
         } else {
@@ -543,39 +802,46 @@ class Camera2Controller(
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggb(s.kelvin, s.wbAB, s.wbGM))
         }
 
+        val afModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+        val minFocusDist = chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         if (s.autoFocus) {
-            if (isTapFocused) {
+            if (isTapFocused && afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 tapFocusRegions?.let { builder.set(CaptureRequest.CONTROL_AF_REGIONS, it) }
-            } else {
+            } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_OFF)) {
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
             }
         } else {
-            val minFocusDist = chars?.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 10f
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            val diopters = (1f - s.focusNormalized.coerceIn(0f, 1f)) * minFocusDist
-            builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
+            if (minFocusDist > 0.01f) {
+                val diopters = (1f - s.focusNormalized.coerceIn(0f, 1f)) * minFocusDist
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, diopters)
+            }
         }
 
-        builder.set(
-            CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
-            if (s.stabMode.ois) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
-            else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
-        )
-        builder.set(
-            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-            if (s.stabMode.eis) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-        )
+        val oisModes = chars?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        val wantOis = if (s.stabMode.ois) CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
+        else CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF
+        if (oisModes == null || oisModes.contains(wantOis)) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, wantOis)
+        }
+
+        val eisModes = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+        val wantEis = if (s.stabMode.eis) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+        else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+        if (eisModes == null || eisModes.contains(wantEis)) {
+            builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, wantEis)
+        }
     }
 
     private fun kelvinToRggb(kelvin: Int, ab: Int, gm: Int): RggbChannelVector {
         val k = kelvin.coerceIn(2500, 9900)
-        // Warm-calibrated neutral balance for LYTIA-700C matching Sony A7C II at 5600K
         val t = (k - 5600f) / 2600f
-        var r = (1.92f + t * 0.56f + ab * 0.025f).coerceIn(1.05f, 3.4f)
+        var r = (deviceProfile.wbBaseR + t * 0.56f + ab * 0.025f).coerceIn(1.05f, 3.4f)
         var g = (1.00f + (if (gm > 0) gm * 0.015f else 0f)).coerceIn(1.0f, 1.35f)
-        var b = (1.78f - t * 0.54f - ab * 0.025f).coerceIn(1.05f, 3.4f)
+        var b = (deviceProfile.wbBaseB - t * 0.54f - ab * 0.025f).coerceIn(1.05f, 3.4f)
         if (gm < 0) {
             val lift = (-gm) * 0.018f
             r = (r + lift).coerceAtMost(3.4f)

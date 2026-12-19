@@ -2,6 +2,7 @@ package com.cinemarawcam
 
 import android.media.AudioDeviceInfo
 import android.net.Uri
+import android.os.Build
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -85,7 +86,10 @@ data class LensInfo(
     val focalMm: Float,
     val aperture: Float,
     val sensorName: String,
-    val zoomRatio: Float = 1.0f
+    val zoomRatio: Float = 1.0f,
+    val eq35mm: Int = 24,
+    val supports4K: Boolean = true,
+    val maxFps: Int = 30
 )
 
 data class AudioInputOption(
@@ -206,7 +210,7 @@ object ClipNaming {
     <AudioRecPort port="DIRECT" audioCodec="AAC_48KHZ_256K" trackDst="CH1"/>
     <AudioRecPort port="DIRECT" audioCodec="AAC_48KHZ_256K" trackDst="CH2"/>
   </AudioFormat>
-  <Device manufacturer="Motorola" modelName="Edge 50 Fusion (CinemaRaw Cam)" serialNo="LYTIA700C"/>
+  <Device manufacturer="${Build.MANUFACTURER}" modelName="${Build.MODEL} (CinemaRaw Cam)" serialNo="${lens.sensorName}"/>
   <AcquisitionRecord>
     <Group name="CameraUnitMetadataSet">
       <Item name="CaptureGammaEquation" value="${state.colorProfile.sonyGamma}"/>
@@ -215,7 +219,7 @@ object ClipNaming {
       <Item name="ShutterSpeed" value="1/${state.shutterDenom}s"/>
       <Item name="WhiteBalanceKelvin" value="${state.kelvin}K"/>
       <Item name="WhiteBalanceFilter" value="A-B:${state.wbAB}, G-M:${state.wbGM}"/>
-      <Item name="LensMount" value="${lens.tag} f/${String.format(Locale.US, "%.2f", lens.aperture)}"/>
+      <Item name="LensMount" value="${lens.tag} (${lens.eq35mm}mm) f/${String.format(Locale.US, "%.2f", lens.aperture)}"/>
     </Group>
   </AcquisitionRecord>
 </NonRealTimeMeta>"""
