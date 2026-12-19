@@ -21,6 +21,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import android.util.LruCache
 import android.util.Size
 import android.view.Gravity
 import android.view.MotionEvent
@@ -40,6 +41,8 @@ import android.widget.VideoView
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class GalleryDialog(
     private val context: Context,
@@ -49,6 +52,27 @@ class GalleryDialog(
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val softInterpolator = DecelerateInterpolator(1.6f)
+
+    // Bounded 12 MB thumbnail cache to prevent OOM when scrolling many 4K clips
+    private val thumbCache = object : LruCache<String, Bitmap>(12 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    private fun downscaleBitmap(src: Bitmap, maxDim: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        if (w <= maxDim && h <= maxDim) return src
+        val scale = maxDim.toFloat() / max(w, h).coerceAtLeast(1).toFloat()
+        val nw = (w * scale).roundToInt().coerceAtLeast(1)
+        val nh = (h * scale).roundToInt().coerceAtLeast(1)
+        return try {
+            val scaled = Bitmap.createScaledBitmap(src, nw, nh, true)
+            if (scaled !== src) src.recycle()
+            scaled
+        } catch (_: Throwable) {
+            src
+        }
+    }
 
     fun loadAllItems(callback: (List<GalleryItem>) -> Unit) {
         ioExecutor.execute {
@@ -74,20 +98,22 @@ class GalleryDialog(
                     arrayOf("%CinemaRawCam%"),
                     "${MediaStore.Video.Media.DATE_ADDED} DESC"
                 )?.use { c ->
-                    val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
-                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
-                    val durCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
-                    val dateCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_ADDED)
-                    while (c.moveToNext()) {
-                        val id = c.getLong(idCol)
-                        val name = c.getString(nameCol) ?: "Clip.MP4"
-                        val dur = c.getLong(durCol)
-                        val added = c.getLong(dateCol)
-                        val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
-                        all.add(GalleryItem(uri, name, MediaKind.VIDEO, dur, isExternal = false, dateAddedSec = added))
+                    val idCol = c.getColumnIndex(MediaStore.Video.Media._ID)
+                    val nameCol = c.getColumnIndex(MediaStore.Video.Media.DISPLAY_NAME)
+                    val durCol = c.getColumnIndex(MediaStore.Video.Media.DURATION)
+                    val dateCol = c.getColumnIndex(MediaStore.Video.Media.DATE_ADDED)
+                    if (idCol >= 0) {
+                        while (c.moveToNext()) {
+                            val id = c.getLong(idCol)
+                            val name = if (nameCol >= 0) (c.getString(nameCol) ?: "Clip.MP4") else "Clip.MP4"
+                            val dur = if (durCol >= 0) c.getLong(durCol) else 0L
+                            val added = if (dateCol >= 0) c.getLong(dateCol) else 0L
+                            val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                            all.add(GalleryItem(uri, name, MediaKind.VIDEO, dur, isExternal = false, dateAddedSec = added))
+                        }
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             // 2. Internal Stills PNG (DCIM/CinemaRawCam/Stills)
             val imgProj = arrayOf(
@@ -108,23 +134,27 @@ class GalleryDialog(
                     arrayOf("%CinemaRawCam%"),
                     "${MediaStore.Images.Media.DATE_ADDED} DESC"
                 )?.use { c ->
-                    val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                    val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
-                    val dateCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_ADDED)
-                    while (c.moveToNext()) {
-                        val id = c.getLong(idCol)
-                        val name = c.getString(nameCol) ?: "STILL.PNG"
-                        val added = c.getLong(dateCol)
-                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                        all.add(GalleryItem(uri, name, MediaKind.STILL, 0L, isExternal = false, dateAddedSec = added))
+                    val idCol = c.getColumnIndex(MediaStore.Images.Media._ID)
+                    val nameCol = c.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                    val dateCol = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
+                    if (idCol >= 0) {
+                        while (c.moveToNext()) {
+                            val id = c.getLong(idCol)
+                            val name = if (nameCol >= 0) (c.getString(nameCol) ?: "STILL.PNG") else "STILL.PNG"
+                            val added = if (dateCol >= 0) c.getLong(dateCol) else 0L
+                            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                            all.add(GalleryItem(uri, name, MediaKind.STILL, 0L, isExternal = false, dateAddedSec = added))
+                        }
                     }
                 }
-            } catch (_: Exception) {}
+            } catch (_: Throwable) {}
 
             // 3. External Memory (PRIVATE/M4ROOT/CLIP + DCIM)
-            externalTreeUriProvider()?.let { treeUri ->
-                all.addAll(ExternalStorageManager.listExternalMedia(context, treeUri))
-            }
+            try {
+                externalTreeUriProvider()?.let { treeUri ->
+                    all.addAll(ExternalStorageManager.listExternalMedia(context, treeUri))
+                }
+            } catch (_: Throwable) {}
 
             val sorted = all.sortedByDescending { it.dateAddedSec }
             mainHandler.post { callback(sorted) }
@@ -132,16 +162,23 @@ class GalleryDialog(
     }
 
     fun loadSquareThumbnail(item: GalleryItem, callback: (Bitmap?) -> Unit) {
+        val cacheKey = item.uri.toString()
+        val cached = thumbCache.get(cacheKey)
+        if (cached != null && !cached.isRecycled) {
+            callback(cached)
+            return
+        }
+
         ioExecutor.execute {
             val bmp = try {
-                if (item.kind == MediaKind.STILL) {
-                    decodeSampledBitmap(item.uri, 380, 380)
+                val raw = if (item.kind == MediaKind.STILL) {
+                    decodeSampledBitmap(item.uri, 320, 320, rgb565 = true)
                 } else {
                     var thumb: Bitmap? = null
                     if (!item.isExternal && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         thumb = try {
-                            context.contentResolver.loadThumbnail(item.uri, Size(360, 360), null)
-                        } catch (_: Exception) {
+                            context.contentResolver.loadThumbnail(item.uri, Size(320, 320), null)
+                        } catch (_: Throwable) {
                             null
                         }
                     }
@@ -150,23 +187,32 @@ class GalleryDialog(
                         try {
                             context.contentResolver.openFileDescriptor(item.uri, "r")?.use { pfd ->
                                 mmr.setDataSource(pfd.fileDescriptor)
-                                thumb = mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                thumb = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                                    mmr.getScaledFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 320, 320)
+                                } else {
+                                    mmr.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                }
                             }
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                         } finally {
-                            try { mmr.release() } catch (_: Exception) {}
+                            try { mmr.release() } catch (_: Throwable) {}
                         }
                     }
                     thumb
                 }
-            } catch (_: Exception) {
+                raw?.let { downscaleBitmap(it, 320) }
+            } catch (_: Throwable) {
                 null
+            }
+
+            if (bmp != null && !bmp.isRecycled) {
+                thumbCache.put(cacheKey, bmp)
             }
             mainHandler.post { callback(bmp) }
         }
     }
 
-    private fun decodeSampledBitmap(uri: Uri, reqW: Int, reqH: Int): Bitmap? {
+    private fun decodeSampledBitmap(uri: Uri, reqW: Int, reqH: Int, rgb565: Boolean = false): Bitmap? {
         return try {
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
@@ -178,16 +224,21 @@ class GalleryDialog(
                     sample *= 2
                 }
             }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample.coerceAtLeast(1) }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sample.coerceAtLeast(1)
+                if (rgb565) inPreferredConfig = Bitmap.Config.RGB_565
+            }
             context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }
 
     fun show(initialKind: MediaKind = MediaKind.VIDEO) {
         val dialog = Dialog(context, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        try {
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        } catch (_: Throwable) {}
 
         var activeTab = initialKind
         var cachedAll: List<GalleryItem> = emptyList()
@@ -265,6 +316,7 @@ class GalleryDialog(
 
         fun reloadAll() {
             loadAllItems { items ->
+                if (!dialog.isShowing) return@loadAllItems
                 cachedAll = items
                 onItemsChanged(items)
                 updateTabStyles()
@@ -274,7 +326,7 @@ class GalleryDialog(
 
         renderGrid = {
             grid.removeAllViews()
-            val filtered = cachedAll.filter { it.kind == activeTab }
+            val filtered = cachedAll.filter { it.kind == activeTab }.take(80)
             if (filtered.isEmpty()) {
                 val msg = if (activeTab == MediaKind.VIDEO) {
                     "No hay videos grabados todav\u00EDa."
@@ -315,7 +367,9 @@ class GalleryDialog(
                         )
                     }
                     loadSquareThumbnail(item) { bmp ->
-                        if (bmp != null) thumb.setImageBitmap(bmp)
+                        if (bmp != null && !bmp.isRecycled && dialog.isShowing) {
+                            thumb.setImageBitmap(bmp)
+                        }
                     }
                     card.addView(thumb)
 
@@ -385,8 +439,12 @@ class GalleryDialog(
                     card.addView(nameLabel)
 
                     card.setOnClickListener {
-                        openFullscreenViewer(viewerOverlay, filtered, index) {
-                            reloadAll()
+                        try {
+                            openFullscreenViewer(viewerOverlay, filtered, index) {
+                                reloadAll()
+                            }
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "Error abriendo clip: ${t.javaClass.simpleName}", Toast.LENGTH_SHORT).show()
                         }
                     }
                     grid.addView(card)
@@ -419,7 +477,7 @@ class GalleryDialog(
 
         val closeBtn = makePillButton("CERRAR  \u2715", "#18181B", "#5522D3EE", Color.WHITE) {
             root.animate().alpha(0f).setDuration(160L).withEndAction {
-                try { dialog.dismiss() } catch (_: Exception) {}
+                try { dialog.dismiss() } catch (_: Throwable) {}
             }.start()
         }
 
@@ -435,7 +493,6 @@ class GalleryDialog(
         dialog.setContentView(root)
         dialog.show()
 
-        // Gentle fade-in on gallery open
         root.animate().alpha(1f).setDuration(200L).setInterpolator(softInterpolator).start()
         reloadAll()
     }
@@ -466,7 +523,6 @@ class GalleryDialog(
         var activeVideoView: VideoView? = null
         var progressTick: Runnable? = null
 
-        // 1. Fullscreen edge-to-edge media stage
         val stageHolder = FrameLayout(context).apply {
             setBackgroundColor(Color.BLACK)
             layoutParams = FrameLayout.LayoutParams(
@@ -476,7 +532,6 @@ class GalleryDialog(
         }
         container.addView(stageHolder)
 
-        // 2. Translucent Floating Top Bar
         val topOverlay = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -529,7 +584,7 @@ class GalleryDialog(
 
         fun closeViewerSmooth() {
             progressTick?.let { mainHandler.removeCallbacks(it) }
-            try { activeVideoView?.stopPlayback() } catch (_: Exception) {}
+            try { activeVideoView?.stopPlayback() } catch (_: Throwable) {}
             container.animate()
                 .alpha(0f)
                 .scaleX(0.98f)
@@ -563,7 +618,6 @@ class GalleryDialog(
         topOverlay.addView(closeViewerBtn)
         container.addView(topOverlay)
 
-        // 3. Translucent Floating Bottom Bar
         val bottomOverlay = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -633,14 +687,18 @@ class GalleryDialog(
             }
             addView(shareIconView)
             setOnClickListener {
-                val item = items[currentIndex]
-                val mime = if (item.kind == MediaKind.VIDEO) "video/mp4" else "image/png"
-                val intent = Intent(Intent.ACTION_SEND).apply {
-                    type = mime
-                    putExtra(Intent.EXTRA_STREAM, item.uri)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                try {
+                    val item = items[currentIndex]
+                    val mime = if (item.kind == MediaKind.VIDEO) "video/mp4" else "image/png"
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = mime
+                        putExtra(Intent.EXTRA_STREAM, item.uri)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    context.startActivity(Intent.createChooser(intent, "Compartir ${item.name}"))
+                } catch (_: Throwable) {
+                    Toast.makeText(context, "No se pudo abrir compartir", Toast.LENGTH_SHORT).show()
                 }
-                context.startActivity(Intent.createChooser(intent, "Compartir ${item.name}"))
             }
         }
 
@@ -674,13 +732,14 @@ class GalleryDialog(
                 } else {
                     mainHandler.removeCallbacks(resetDeleteArmed)
                     progressTick?.let { mainHandler.removeCallbacks(it) }
-                    try { activeVideoView?.stopPlayback() } catch (_: Exception) {}
+                    try { activeVideoView?.stopPlayback() } catch (_: Throwable) {}
                     val deleted = if (item.isExternal) {
                         ExternalStorageManager.deleteExternalItem(context, externalTreeUriProvider(), item)
                     } else {
-                        try { context.contentResolver.delete(item.uri, null, null) > 0 } catch (_: Exception) { false }
+                        try { context.contentResolver.delete(item.uri, null, null) > 0 } catch (_: Throwable) { false }
                     }
                     if (deleted) {
+                        thumbCache.remove(item.uri.toString())
                         Toast.makeText(context, "Eliminado: ${item.name}", Toast.LENGTH_SHORT).show()
                         closeViewerSmooth()
                         onItemsMutated()
@@ -708,7 +767,7 @@ class GalleryDialog(
 
         fun bindCurrentItem() {
             progressTick?.let { mainHandler.removeCallbacks(it) }
-            try { activeVideoView?.stopPlayback() } catch (_: Exception) {}
+            try { activeVideoView?.stopPlayback() } catch (_: Throwable) {}
             activeVideoView = null
             stageHolder.removeAllViews()
             mainHandler.removeCallbacks(resetDeleteArmed)
@@ -730,6 +789,10 @@ class GalleryDialog(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         Gravity.CENTER
                     )
+                    setOnErrorListener { _, _, _ ->
+                        Toast.makeText(context, "No se pudo reproducir este clip", Toast.LENGTH_SHORT).show()
+                        true
+                    }
                     setVideoURI(item.uri)
                 }
                 activeVideoView = vv
@@ -776,9 +839,9 @@ class GalleryDialog(
                 stageHolder.addView(img)
                 val targetUri = item.uri
                 ioExecutor.execute {
-                    val bmp = decodeSampledBitmap(targetUri, 1920, 1080)
+                    val bmp = decodeSampledBitmap(targetUri, 1920, 1080, rgb565 = false)
                     mainHandler.post {
-                        if (bmp != null && currentIndex in items.indices && items[currentIndex].uri == targetUri) {
+                        if (bmp != null && !bmp.isRecycled && currentIndex in items.indices && items[currentIndex].uri == targetUri) {
                             img.setImageBitmap(bmp)
                         }
                     }
@@ -786,10 +849,9 @@ class GalleryDialog(
             }
         }
 
-        // Gentle, damped horizontal swipe (next/prev) + gentle swipe-down (close) + tap (toggle bars)
         var downX = 0f
         var downY = 0f
-        var dragAxis = 0 // 0=none, 1=horiz, 2=down
+        var dragAxis = 0
         var isAnimatingSwitch = false
 
         fun switchItemGentle(direction: Int) {

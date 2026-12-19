@@ -584,20 +584,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun closeAllFloatingPanels() {
         activePopoverKey = null
         activeSliderKey = null
-        resPopover.visibility = View.GONE
-        bitratePopover.visibility = View.GONE
-        profilePopover.visibility = View.GONE
-        storagePopover.visibility = View.GONE
-        lensPopover.visibility = View.GONE
-        audioPopover.visibility = View.GONE
-        toolsDrawer.visibility = View.GONE
-        vSliderPanel.visibility = View.GONE
-        sonyWbPanel.visibility = View.GONE
-        syncToolsLabels()
-        syncManualBarLabels()
+        if (::resPopover.isInitialized) resPopover.visibility = View.GONE
+        if (::bitratePopover.isInitialized) bitratePopover.visibility = View.GONE
+        if (::profilePopover.isInitialized) profilePopover.visibility = View.GONE
+        if (::storagePopover.isInitialized) storagePopover.visibility = View.GONE
+        if (::lensPopover.isInitialized) lensPopover.visibility = View.GONE
+        if (::audioPopover.isInitialized) audioPopover.visibility = View.GONE
+        if (::toolsDrawer.isInitialized) toolsDrawer.visibility = View.GONE
+        if (::vSliderPanel.isInitialized) vSliderPanel.visibility = View.GONE
+        if (::sonyWbPanel.isInitialized) sonyWbPanel.visibility = View.GONE
+        try { syncToolsLabels() } catch (_: Throwable) {}
+        try { syncManualBarLabels() } catch (_: Throwable) {}
     }
-
     private fun togglePopover(key: String, panel: View, onBeforeOpen: () -> Unit = {}) {
+        try {
         if (activePopoverKey == key && panel.visibility == View.VISIBLE) {
             closeAllFloatingPanels()
             return
@@ -609,6 +609,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         panel.bringToFront()
         rootLayout.invalidate()
         syncToolsLabels()
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Error menu: ${t.javaClass.simpleName} - ${t.message}", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun showAsyncStatus(msg: String, hexColor: String, autoHideMs: Long) {
@@ -1382,8 +1385,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             background = makeHudDrawable("#CC18181B", "#5522D3EE", 9)
             clipToOutline = true
             setOnClickListener {
-                closeAllFloatingPanels()
-                galleryDialog.show(MediaKind.VIDEO)
+                try {
+                    closeAllFloatingPanels()
+                    galleryDialog.show(MediaKind.VIDEO)
+                } catch (t: Throwable) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Error galer\u00EDa: ${t.javaClass.simpleName} - ${t.message}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
         galleryThumbImg = ImageView(this).apply {
