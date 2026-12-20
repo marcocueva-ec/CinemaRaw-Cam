@@ -385,7 +385,7 @@ class GlCinemaRenderer(
             encElapsedMs = (System.nanoTime() - encStartNs) / 1_000_000L
         }
 
-        // PASS 2: Preview Surface (during 4K >=30fps REC, halve preview rate so Adreno 710 locks 30fps encoder at 0 DF)
+        // PASS 2: Preview Surface (during 4K >=30fps REC, halve preview rate so GPU locks 30fps encoder at 0 DF)
         val isHeavy4k30 = recordingNow && maxOf(encoderWidth, encoderHeight) >= 3840 && state.fps >= 30
         val frameBudgetMs = (1000L / state.fps.coerceAtLeast(1)) - 14L
         val skipPreviewToSaveFrame = (isHeavy4k30 && (frameCounter and 1) == 1) ||
@@ -401,7 +401,7 @@ class GlCinemaRenderer(
             EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
         }
 
-        // PASS 3: Optional Still PNG capture (clean frame without HUD/overlays)
+        // PASS 3: Optional Still PNG capture (clean frame without HUD/overlays, portrait or landscape)
         val stillCb = pendingStillCallback
         if (stillCb != null) {
             pendingStillCallback = null
@@ -412,7 +412,7 @@ class GlCinemaRenderer(
             stillCb(bmp)
         }
 
-        // PASS 4: Histogram FBO (PAUSED during recording to maintain rock-solid 24fps!)
+        // PASS 4: Histogram FBO (PAUSED during recording)
         frameCounter++
         if (!recordingNow && histogramVisibleProvider() && frameCounter % 10 == 0) {
             sampleHistogramFbo(state, previewTexMat)
@@ -422,8 +422,18 @@ class GlCinemaRenderer(
     private fun renderStillBitmap(state: CameraState, texMatrix: FloatArray, swapDims: Boolean = false): Bitmap? {
         val baseW = if (swapDims) sensorHeight else sensorWidth
         val baseH = if (swapDims) sensorWidth else sensorHeight
-        val capW = if (baseW >= baseH) baseW.coerceAtMost(1920) else ((baseW.toFloat() * baseH.coerceAtMost(1920).toFloat()) / baseH.coerceAtLeast(1).toFloat()).roundToInt().coerceAtLeast(2)
-        val capH = if (baseW >= baseH) ((capW.toFloat() * baseH.toFloat()) / baseW.coerceAtLeast(1).toFloat()).roundToInt().coerceAtLeast(2) else baseH.coerceAtMost(1920)
+        val capW = if (baseW >= baseH) {
+            baseW.coerceAtMost(1920)
+        } else {
+            ((baseW.toFloat() * baseH.coerceAtMost(1920).toFloat()) / baseH.coerceAtLeast(1).toFloat())
+                .roundToInt().coerceAtLeast(2)
+        }
+        val capH = if (baseW >= baseH) {
+            ((capW.toFloat() * baseH.toFloat()) / baseW.coerceAtLeast(1).toFloat())
+                .roundToInt().coerceAtLeast(2)
+        } else {
+            baseH.coerceAtMost(1920)
+        }
 
         val texArr = IntArray(1)
         val fboArr = IntArray(1)
